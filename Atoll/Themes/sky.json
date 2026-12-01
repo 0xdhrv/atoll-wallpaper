@@ -1,0 +1,25 @@
+{
+  "id": "sky",
+  "name": "Sky",
+  "generator": "canopy",
+  "priority": "P1",
+  "visitor": "birds",
+  "palette": {
+    "plate": "#5F7194",
+    "edge": "#8293B3",
+    "line": "#DCE5F2",
+    "near": "#86BDEB",
+    "far": "#4E8FD6",
+    "accent": "#B5D8F7",
+    "shadow": "#3A6EA8"
+  },
+  "dusk": {
+    "plate": "#4A5677",
+    "edge": "#626F90",
+    "line": "#B7C2D8",
+    "near": "#5E6FA8",
+    "far": "#2E3A72",
+    "accent": "#F2B48A",
+    "shadow": "#1C2350"
+  }
+}

@@ -1,0 +1,206 @@
+---
+import AtollStage from "@/components/atoll/AtollStage";
+import {
+  DesktopControls,
+  IslandControls,
+  LegibilityControls,
+  PixelControls,
+  ShapeControls,
+  ThemePicker,
+  TimeControls,
+  VisitorControls,
+} from "@/components/atoll/Controls";
+import ProgressiveBlur from "@/components/ProgressiveBlur.astro";
+import Layout from "@/layouts/Layout.astro";
+import { THEMES } from "@/lib/atoll/themes";
+
+const description =
+  "Atoll is a live wallpaper for macOS that grows a landscape around your desktop icons. Try it in the browser: drag icons, change themes, scrub the time of day.";
+const site = Astro.site?.href ?? Astro.url.origin;
+
+// Structured data: the app, and the site that shows it off.
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      name: "Atoll",
+      description,
+      url: site,
+      image: new URL("/og.png", site).href,
+      applicationCategory: "DesktopEnhancementApplication",
+      operatingSystem: "macOS 14 or later",
+    },
+    { "@type": "WebSite", name: "Atoll", url: site },
+  ],
+};
+---
+
+<Layout
+  documentTitle="Atoll · Live wallpaper drawn from your desktop icons"
+  description={description}
+>
+  <script slot="head" type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+  <main id="main-content" tabindex="-1" class="full-bleed-wrapper flex-1 pb-24">
+    <div>
+      <section class="max-w-2xl pt-12 pb-10 lg:pt-16 lg:pb-14">
+        <p class="text-sm text-muted-foreground">Live wallpaper for macOS</p>
+        <h1 class="mt-4 font-pixel text-5xl leading-[1.05] text-link sm:text-7xl">
+          Your desktop icons draw the map.
+        </h1>
+        <p class="mt-6 text-muted-foreground">
+          Atoll reads where Finder put your icons and grows a landscape around them: an island under
+          every file, water in the gaps, a coast that follows when you tidy up. The desktop below
+          runs Atoll's own shaders in your browser. Drag an icon.
+        </p>
+      </section>
+
+      <div class="grid gap-x-12 lg:grid-cols-[minmax(0,1fr)_22rem]">
+        <div
+          id="atoll-stage"
+          class="sticky top-[env(safe-area-inset-top,0px)] z-10 -mr-(--pad-right) -ml-(--pad-left) bg-background pt-2 pr-[max(0.5rem,env(safe-area-inset-right,0px))] pb-2 pl-[max(0.5rem,env(safe-area-inset-left,0px))] lg:static lg:mx-0 lg:bg-transparent lg:p-0"
+        >
+          <div class="atoll-screen h-[46svh] overflow-hidden smooth-shadow-ring-md lg:sticky lg:top-6 lg:aspect-[16/10] lg:h-auto lg:max-h-[calc(100svh-3rem)]">
+            <AtollStage client:only="react">
+              <div
+                slot="fallback"
+                class="grid size-full place-items-center bg-[#1FA2B5] p-6 text-center text-sm text-white"
+              >
+                Loading the desktop. It needs JavaScript and WebGL2.
+              </div>
+            </AtollStage>
+          </div>
+          <ProgressiveBlur strong="top" class="inset-x-0 top-full h-10 lg:hidden" />
+        </div>
+
+        <div class="grid gap-20 pt-10 lg:pt-0">
+          <section aria-labelledby="drag">
+            <h2 id="drag" class="font-pixel text-2xl leading-tight text-link">
+              Move an icon, move the coast
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              Each icon raises a rounded island under itself and its label. Islands that come within
+              twice the coast distance melt into one, so a tidy column becomes a peninsula and a
+              lone folder stays an island. Short moves slide the land; long ones sink it and grow it
+              back where you drop it, with foam rings at both ends.
+            </p>
+            <div class="mt-6">
+              <DesktopControls client:load />
+            </div>
+          </section>
+
+          <section aria-labelledby="themes">
+            <h2 id="themes" class="font-pixel text-2xl leading-tight text-link">
+              {THEMES.length} landscapes, three ways to read them
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              Every theme reads the same field. Shore puts land inside it and water outside. Canopy
+              floats a cloud over each icon and drops its shadow on the meadow. Clearing cuts open
+              ground out of forest, autumn woods, blossom or dunes.
+            </p>
+            <div class="mt-6">
+              <ThemePicker client:load />
+            </div>
+          </section>
+
+          <section aria-labelledby="shape">
+            <h2 id="shape" class="font-pixel text-2xl leading-tight text-link">
+              Shape the shoreline
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              Distance sets how far the coast sits from your icons; winding sets how much it
+              wanders. The noise is seeded from the theme and the display, so the same layout always
+              draws the same map.
+            </p>
+            <div class="mt-6">
+              <ShapeControls client:load />
+            </div>
+          </section>
+
+          <section aria-labelledby="time">
+            <h2 id="time" class="font-pixel text-2xl leading-tight text-link">
+              Dawn, day, dusk, night
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              Atoll relights each palette in OKLab as the day turns, with sunrise and sunset that
+              shift with the season. At golden hour a warm glint crosses the water. At night the
+              moon lays a glade and the sparkles turn into stars.
+            </p>
+            <div class="mt-6">
+              <TimeControls client:load />
+            </div>
+          </section>
+
+          <section aria-labelledby="pixel">
+            <h2 id="pixel" class="font-pixel text-2xl leading-tight text-link">
+              Pixel art, on by default
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              Colour bands step through an ordered dither, motion ticks at eight frames a second,
+              and switching themes dissolves the screen cell by cell. Turn it off for smooth paint.
+            </p>
+            <div class="mt-6">
+              <PixelControls client:load />
+            </div>
+          </section>
+
+          <section aria-labelledby="visitors">
+            <h2 id="visitors" class="font-pixel text-2xl leading-tight text-link">
+              Small visitors
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              A kayak, a seal, koi, a kite flier. Visitors keep to open space, 40 pt from any coast
+              and 24 pt from any icon, and turn away from your pointer. Rocks, reeds, palms and
+              icebergs settle only where they can't touch a label.
+            </p>
+            <div class="mt-6">
+              <VisitorControls client:load />
+            </div>
+          </section>
+
+          <section aria-labelledby="legible">
+            <h2 id="legible" class="font-pixel text-2xl leading-tight text-link">
+              Labels stay readable
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              Finder draws filenames in white. The ground under every label must reach 4.5:1 against
+              white, or the theme is refused when it loads. Night and dusk palettes get the same
+              check and darken until they pass.
+            </p>
+            <div class="mt-6">
+              <LegibilityControls client:load />
+            </div>
+          </section>
+
+          <section aria-labelledby="islands">
+            <h2 id="islands" class="font-pixel text-2xl leading-tight text-link">
+              Islands with names
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              An island that holds exactly one folder takes that folder's name, set in italics in
+              the water beside it.
+            </p>
+            <div class="mt-6">
+              <IslandControls client:load />
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <footer class="mt-24 grid gap-2 border-t border-border pt-8 text-sm text-muted-foreground">
+        <p>
+          Atoll needs macOS 14 or later and lives in the menu bar. It's written in Swift with
+          SwiftUI, AppKit and Metal, and only reads where your icons sit.
+        </p>
+        <p>
+          This page is a port: the same signed-distance field, shading and visitors, rewritten for
+          WebGL2.
+        </p>
+      </footer>
+    </div>
+  </main>
+  <ProgressiveBlur
+    strong="bottom"
+    class="fixed inset-x-0 bottom-0 z-20 h-[calc(3.5rem+env(safe-area-inset-bottom,0px))]"
+  />
+</Layout>

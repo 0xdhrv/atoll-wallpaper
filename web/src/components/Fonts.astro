@@ -1,0 +1,23 @@
+---
+import { Font } from "astro:assets";
+import type { CssVariable } from "astro:assets";
+
+import { availableLicensedFonts } from "@/lib/licensed-fonts";
+
+// astro.config.mjs registers a licensed family only when all its files
+// are present, so the same check decides which variables exist here.
+const licensedFiles = Object.keys(import.meta.glob("../assets/fonts/licensed/*.woff2"));
+const licensed = availableLicensedFonts((file) =>
+  licensedFiles.some((path) => path.endsWith(`/${file}`)),
+);
+---
+
+<!-- Only the Inter core is preloaded; every other face loads when text needs it. -->
+<Font cssVariable="--font-inter-core" preload />
+<Font cssVariable="--font-inter-ext" />
+<Font cssVariable="--font-cormorant" />
+<!-- The hero headline is set in it, so it preloads with the Inter core. -->
+<Font cssVariable="--font-geist-pixel" preload />
+{licensed.map((font) => (
+  <Font cssVariable={font.cssVariable as CssVariable} />
+))}

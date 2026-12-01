@@ -1,0 +1,21 @@
+{
+  "id": "desert",
+  "name": "Desert",
+  "generator": "clearing",
+  "priority": "P2",
+  "style": "dunes",
+  "visitor": "tumbleweed",
+  "decorations": [
+    "cactus",
+    "rock"
+  ],
+  "palette": {
+    "plate": "#86603D",
+    "edge": "#9C744C",
+    "line": "#6B4526",
+    "near": "#E2B77A",
+    "far": "#C98E52",
+    "accent": "#F3D9A6",
+    "shadow": "#8A5A30"
+  }
+}

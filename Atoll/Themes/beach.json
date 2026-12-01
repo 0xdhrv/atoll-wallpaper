@@ -1,0 +1,29 @@
+{
+  "id": "beach",
+  "name": "Beach",
+  "generator": "shore",
+  "priority": "P0",
+  "visitor": "kayak",
+  "palette": {
+    "plate": "#8E6F45",
+    "edge": "#C2A77A",
+    "line": "#F6FAF8",
+    "near": "#7ED8D2",
+    "far": "#1FA2B5",
+    "accent": "#FFFFFF",
+    "shadow": "#0F6170"
+  },
+  "dusk": {
+    "plate": "#6E5638",
+    "edge": "#8C7350",
+    "line": "#D9E4EA",
+    "near": "#3F8FA0",
+    "far": "#1B4F6E",
+    "accent": "#FFE2A8",
+    "shadow": "#0B2A3E"
+  },
+  "decorations": [
+    "rock",
+    "palm"
+  ]
+}

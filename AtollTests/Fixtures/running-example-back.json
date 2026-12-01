@@ -1,0 +1,76 @@
+{
+ "names": [
+  "Macintosh HD",
+  "Projects",
+  "Invoices",
+  "Calico.app",
+  "notes.md",
+  "Design",
+  "Receipts",
+  "passlogbook.pdf",
+  "Screenshot 2026-12-01 at 5.10.42 PM.png"
+ ],
+ "displayNames": [
+  "Macintosh HD",
+  "Projects",
+  "Invoices",
+  "Calico",
+  "notes.md",
+  "Design",
+  "Receipts",
+  "passlogbook.pdf",
+  "Screenshot 2026-12-01 at 5.10.42 PM.png"
+ ],
+ "classes": [
+  "cdis",
+  "cfol",
+  "cfol",
+  "appf",
+  "docf",
+  "cfol",
+  "cfol",
+  "docf",
+  "docf"
+ ],
+ "positions": [
+  [
+   1440,
+   60
+  ],
+  [
+   1440,
+   130
+  ],
+  [
+   1440,
+   200
+  ],
+  [
+   1440,
+   270
+  ],
+  [
+   1440,
+   340
+  ],
+  [
+   1440,
+   410
+  ],
+  [
+   1440,
+   480
+  ],
+  [
+   1440,
+   550
+  ],
+  [
+   1440,
+   165
+  ]
+ ],
+ "iconSize": 64,
+ "textSize": 12,
+ "labelPosition": "lbot"
+}

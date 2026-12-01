@@ -1,0 +1,38 @@
+name: App
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["web/**", "**.md"]
+  pull_request:
+    paths-ignore: ["web/**", "**.md"]
+
+permissions: {}
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build
+    # The app icon is an Icon Composer document, which needs Xcode 26 or later.
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Core tests
+        run: swift test
+
+      - name: Build (unsigned Release)
+        run: |
+          xcodegen generate
+          xcodebuild -project Atoll.xcodeproj -scheme Atoll -configuration Release \
+            -derivedDataPath .build/ci CODE_SIGNING_ALLOWED=NO build

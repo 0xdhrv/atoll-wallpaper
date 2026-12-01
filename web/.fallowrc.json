@@ -1,0 +1,15 @@
+{
+  "$schema": "./node_modules/fallow/schema.json",
+  "ignoreDependencies": [
+    // Loaded at runtime by Oxfmt (vp fmt) to format .astro files; never imported.
+    "@astrojs/compiler-rs"
+  ],
+  "duplicates": {
+    // Vendored from shadcn verbatim; refreshed by copying, not edited.
+    "ignore": ["src/styles/shadcn.css"]
+  },
+  "ignoreExports": [
+    // shadcn components export their cva variants for reuse (e.g. a link styled as a button).
+    { "file": "src/components/ui/button.tsx", "exports": ["buttonVariants"] }
+  ]
+}

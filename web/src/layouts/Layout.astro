@@ -1,0 +1,123 @@
+---
+import { SITE_NAME } from "astro:env/client";
+
+import AgentationToolbar from "@/components/AgentationToolbar";
+import Fonts from "@/components/Fonts.astro";
+import SiteHeader from "@/components/SiteHeader.astro";
+import { THEME_COLORS, THEME_STORAGE_KEY } from "@/lib/theme";
+
+import "@/styles/global.css";
+
+interface Props {
+  title?: string;
+  /** The whole <title>, used as is. The home page leads with the name instead. */
+  documentTitle?: string;
+  description?: string;
+  /** Keep the page out of search results, e.g. the 404. */
+  noindex?: boolean;
+  /** Social card. public/og.png is rendered from /og by `pnpm run og`. */
+  image?: { src: string; alt: string; width: number; height: number };
+}
+
+const DEFAULT_IMAGE = {
+  src: "/og.png",
+  alt: "Atoll: a pixel-art beach wallpaper with islands grown under desktop icons, beside the line “Your desktop icons draw the map.”",
+  width: 1200,
+  height: 630,
+};
+
+const { title, documentTitle, description, noindex = false, image = DEFAULT_IMAGE } = Astro.props;
+const fullTitle = documentTitle ?? (title ? `${title} · ${SITE_NAME}` : SITE_NAME);
+const canonical = Astro.site ? new URL(Astro.url.pathname, Astro.site).href : undefined;
+const imageUrl = new URL(image.src, Astro.site ?? Astro.url).href;
+---
+
+<!doctype html>
+<html lang="en" class="h-full font-sans">
+  <head>
+    <meta charset="utf-8" />
+    <!-- viewport-fit=cover paints under the notch; global.css pads content back with env(). -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- No nonce: ui-sdk adds its CSS as constructed style sheets, which the CSP allows. -->
+    <meta property="csp-nonce" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content={THEME_COLORS.light} />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content={THEME_COLORS.dark} />
+    <meta name="generator" content={Astro.generator} />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <title>{fullTitle}</title>
+    {description && <meta name="description" content={description} />}
+    {noindex && <meta name="robots" content="noindex" />}
+    {canonical && !noindex && <link rel="canonical" href={canonical} />}
+    <link rel="sitemap" href="/sitemap-index.xml" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content={SITE_NAME} />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:title" content={fullTitle} />
+    {description && <meta property="og:description" content={description} />}
+    {canonical && <meta property="og:url" content={canonical} />}
+    <meta property="og:image" content={imageUrl} />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content={String(image.width)} />
+    <meta property="og:image:height" content={String(image.height)} />
+    <meta property="og:image:alt" content={image.alt} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={fullTitle} />
+    {description && <meta name="twitter:description" content={description} />}
+    <meta name="twitter:image" content={imageUrl} />
+    <meta name="twitter:image:alt" content={image.alt} />
+    <slot name="head" />
+    <!--
+      Applies the stored theme (light, dark, or system) before first paint so the
+      page never flashes the wrong one. Mirrors resolveTheme in src/lib/theme.ts,
+      which an inline script can't import; ThemeToggle takes over after hydration.
+    -->
+    <script is:inline define:vars={{ storageKey: THEME_STORAGE_KEY, themeColors: THEME_COLORS }}>
+      let theme = "system";
+      try {
+        theme = localStorage.getItem(storageKey) ?? "system";
+      } catch {}
+      const dark =
+        theme === "dark" ||
+        (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+      const root = document.documentElement;
+      root.classList.toggle("dark", dark);
+      root.style.colorScheme = dark ? "dark" : "light";
+      // A theme picked by hand overrides the OS: both tags carry its colour.
+      if (theme !== "system") {
+        for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+          meta.content = themeColors[dark ? "dark" : "light"];
+        }
+      }
+    </script>
+    <!-- Record the last input modality so focus rings follow the keyboard only. -->
+    <script is:inline>
+      (() => {
+        const root = document.documentElement;
+        const set = (input) => {
+          if (root.dataset.input !== input) root.dataset.input = input;
+        };
+        addEventListener("pointerdown", () => set("pointer"), true);
+        addEventListener(
+          "keydown",
+          (event) => {
+            if (!event.metaKey && !event.ctrlKey) set("keyboard");
+          },
+          true,
+        );
+      })();
+    </script>
+    <Fonts />
+  </head>
+  <body class="flex min-h-full flex-col">
+    <a href="#main-content" class="skip-link">
+      Skip to content
+    </a>
+    <SiteHeader />
+    <slot />
+    {import.meta.env.DEV && <AgentationToolbar client:only="react" />}
+  </body>
+</html>

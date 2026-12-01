@@ -1,0 +1,16 @@
+{
+  "id": "autumn",
+  "name": "Autumn",
+  "generator": "clearing",
+  "priority": "P2",
+  "visitor": "leaves",
+  "palette": {
+    "plate": "#5F5E33",
+    "edge": "#7A7845",
+    "line": "#4A2410",
+    "near": "#D9822B",
+    "far": "#B5471F",
+    "accent": "#F2C14E",
+    "shadow": "#3B1A0C"
+  }
+}

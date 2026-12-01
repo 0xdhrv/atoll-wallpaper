@@ -1,0 +1,20 @@
+{
+  "id": "lake",
+  "name": "Lake",
+  "generator": "shore",
+  "priority": "P1",
+  "visitor": "duck",
+  "palette": {
+    "plate": "#4F7A3A",
+    "edge": "#6E9450",
+    "line": "#A9C98A",
+    "near": "#2F5E4C",
+    "far": "#1E4436",
+    "accent": "#CFE8D0",
+    "shadow": "#102A20"
+  },
+  "decorations": [
+    "reed",
+    "lilyPad"
+  ]
+}

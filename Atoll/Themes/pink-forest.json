@@ -1,0 +1,16 @@
+{
+  "id": "pink-forest",
+  "name": "Pink Forest",
+  "generator": "clearing",
+  "priority": "P2",
+  "visitor": "petals",
+  "palette": {
+    "plate": "#557F3E",
+    "edge": "#66904A",
+    "line": "#6E2E4E",
+    "near": "#D98BB0",
+    "far": "#C46A98",
+    "accent": "#F6C6DA",
+    "shadow": "#4A1E35"
+  }
+}

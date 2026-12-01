@@ -1,0 +1,18 @@
+---
+// Stacked backdrop blurs, each masked to a band, so content behind goes from sharp
+// to soft instead of hitting a hard edge. `strong` is the edge with the most blur.
+interface Props {
+  strong: "top" | "bottom";
+  class?: string;
+}
+
+const { strong, class: className } = Astro.props;
+---
+
+<div class:list={["progressive-blur", className]} data-strong={strong} aria-hidden="true">
+  <div></div>
+  <div></div>
+  <div></div>
+  <div></div>
+  <div></div>
+</div>

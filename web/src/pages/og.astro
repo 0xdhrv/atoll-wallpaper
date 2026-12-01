@@ -1,0 +1,53 @@
+---
+// The social card, rendered at 1200 × 630 and saved to public/og.png by
+// `pnpm run og`. The wallpaper on the right is the live engine, pinned to noon
+// on Beach so every render matches.
+import AtollStage from "@/components/atoll/AtollStage";
+import Fonts from "@/components/Fonts.astro";
+import { DEFAULT_SETTINGS } from "@/lib/atoll/terrain";
+
+import "@/styles/global.css";
+
+const initial = {
+  themeId: "beach",
+  light: { mode: "manual" as const, minutes: 12 * 60 + 30 },
+  settings: DEFAULT_SETTINGS,
+  namedIslands: true,
+};
+---
+
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=1200" />
+    <meta name="robots" content="noindex" />
+    <meta property="csp-nonce" />
+    <title>Atoll social card</title>
+    <Fonts />
+    <!-- The render runs against the dev server; keep Astro's toolbar out of the card. -->
+    <style is:global>
+      astro-dev-toolbar {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body class="m-0 overflow-hidden bg-[#0a0a0a]">
+    <main class="flex h-[630px] w-[1200px] gap-12 p-14 text-white">
+      <div class="flex w-[460px] shrink-0 flex-col justify-between">
+        <div class="flex items-center gap-4">
+          <img src="/favicon.svg" alt="" width="44" height="44" class="rounded-[10px]" />
+          <span class="font-pixel text-4xl">Atoll</span>
+        </div>
+        <div>
+          <h1 class="font-pixel text-[64px] leading-[1.04]">Your desktop icons draw the map.</h1>
+          <p class="mt-6 text-2xl text-neutral-400">A live wallpaper for macOS</p>
+        </div>
+        <p class="font-pixel text-2xl text-neutral-500">atoll.dhrv.pw</p>
+      </div>
+      <div class="relative flex-1 overflow-hidden rounded-[28px] ring-1 ring-white/10 [--stage-radius:28px]">
+        <AtollStage client:only="react" initial={initial} screenWidth={720} />
+      </div>
+    </main>
+  </body>
+</html>

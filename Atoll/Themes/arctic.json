@@ -1,0 +1,20 @@
+{
+  "id": "arctic",
+  "name": "Arctic",
+  "generator": "shore",
+  "priority": "P1",
+  "visitor": "seal",
+  "decorations": [
+    "iceberg",
+    "rock"
+  ],
+  "palette": {
+    "plate": "#56708A",
+    "edge": "#9FB6CC",
+    "line": "#F4F9FC",
+    "near": "#6FA9C9",
+    "far": "#1F5D86",
+    "accent": "#FFFFFF",
+    "shadow": "#0E2E48"
+  }
+}

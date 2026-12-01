@@ -1,0 +1,761 @@
+// The browser twin of Atoll/Render/TerrainScene.swift + HostRenderer: bakes the
+// coast field, composites the landscape, draws visitors and scenery, and
+// crossfades between themes. Geometry is in points; the GPU works in pixels.
+
+import { TerrainAnimator } from "./animator";
+import type { Palette } from "./color";
+import {
+  BAKE_FRAG,
+  COMPOSITE_FRAG,
+  FULLSCREEN_VERT,
+  MAX_RIPPLES,
+  MAX_SHAPES,
+  PRESENT_FRAG,
+  SPRITE_FRAG,
+  SPRITE_VERT,
+} from "./shaders";
+import {
+  distanceToRects,
+  fieldValue,
+  islandGroups,
+  mulberry32,
+  shapeFromRect,
+  terrainParams,
+  unionRect,
+  type Point,
+  type Rect,
+  type TerrainParams,
+  type TerrainShape,
+  type ThemeSettings,
+} from "./terrain";
+import type { ThemeDefinition } from "./themes";
+import {
+  DECORATION_SIZE,
+  placeDecorations,
+  ROTATES,
+  RULES,
+  SPRITE_INDEX,
+  spawnVisitors,
+  steerVisitor,
+  stepVisitor,
+  VISITOR_SPRITE,
+  type Decoration,
+  type FieldSampler,
+  type Visitor,
+} from "./visitors";
+
+interface Ripple {
+  x: number;
+  y: number;
+  start: number;
+  sign: number;
+  base: number;
+  speed: number;
+  life: number;
+  strength: number;
+}
+
+export interface DesktopRect {
+  id: string;
+  rect: Rect;
+  name: string;
+  folder: boolean;
+}
+
+export interface IslandLabel {
+  text: string;
+  x: number;
+  y: number;
+}
+
+const GENERATOR_INDEX = { shore: 0, canopy: 1, clearing: 2 } as const;
+const STYLE_INDEX = { painted: 0, ink: 1, dunes: 2 } as const;
+const CROSSFADE = 0.6;
+
+type Program = { program: WebGLProgram; u: Record<string, WebGLUniformLocation | null> };
+
+function compile(gl: WebGL2RenderingContext, vert: string, frag: string): Program {
+  const make = (type: number, source: string) => {
+    const shader = gl.createShader(type)!;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(shader) ?? "shader compile failed");
+    }
+    return shader;
+  };
+  const program = gl.createProgram();
+  gl.attachShader(program, make(gl.VERTEX_SHADER, vert));
+  gl.attachShader(program, make(gl.FRAGMENT_SHADER, frag));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(program) ?? "program link failed");
+  }
+  const u: Program["u"] = {};
+  const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) as number;
+  for (let i = 0; i < count; i++) {
+    const info = gl.getActiveUniform(program, i);
+    if (!info) continue;
+    const name = info.name.replace(/\[0\]$/, "");
+    u[name] = gl.getUniformLocation(program, name);
+  }
+  return { program, u };
+}
+
+interface Target {
+  tex: WebGLTexture;
+  fbo: WebGLFramebuffer;
+}
+
+export class AtollEngine {
+  private gl: WebGL2RenderingContext;
+  private bake!: Program;
+  private composite!: Program;
+  private sprite!: Program;
+  private present!: Program;
+  private detail!: Target;
+  private current!: Target;
+  private previous!: Target;
+  private vao!: WebGLVertexArrayObject;
+
+  /** Virtual screen, points. */
+  width = 1280;
+  height = 800;
+  /** Pixels per point. */
+  scale = 1;
+  private pxW = 1;
+  private pxH = 1;
+
+  theme!: ThemeDefinition;
+  settings!: ThemeSettings;
+  params!: TerrainParams;
+  palette!: Palette;
+  nightness = 0;
+  golden = 0;
+  reducedMotion = false;
+  visitorsAllowed = true;
+
+  private animator = new TerrainAnimator(120);
+  private rects: DesktopRect[] = [];
+  private ripples: Ripple[] = [];
+  private decorations: Decoration[] = [];
+  visitors: Visitor[] = [];
+  private visitorFade = 1;
+  private visitorRng = mulberry32(1);
+  cursor: Point | null = null;
+  /** Play mode: arrow-key direction for the first visitor. */
+  steering: Point | null = null;
+  /** Play mode: a point the first visitor heads for while the pointer is held. */
+  steerTarget: Point | null = null;
+
+  private needsBake = true;
+  private bakedWhileAnimating = false;
+  private pendingSettle = false;
+  private dirty = true;
+  private fadeStart = -1;
+  private hasFrame = false;
+  private lastTime = 0;
+  private raf = 0;
+  private active = false;
+  private lost = false;
+  onSettle?: () => void;
+  /** The first presented frame after creation or a resize. */
+  onFirstFrame?: () => void;
+
+  constructor(private canvas: HTMLCanvasElement) {
+    const gl = canvas.getContext("webgl2", {
+      antialias: false,
+      alpha: false,
+      preserveDrawingBuffer: false,
+    });
+    if (!gl) throw new Error("WebGL2 unavailable");
+    this.gl = gl;
+    this.init();
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      this.lost = true;
+      cancelAnimationFrame(this.raf);
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      this.lost = false;
+      this.init();
+      this.allocate();
+      this.needsBake = true;
+      this.hasFrame = false;
+      if (this.active) this.loop();
+    });
+  }
+
+  private init() {
+    const gl = this.gl;
+    this.bake = compile(gl, FULLSCREEN_VERT, BAKE_FRAG);
+    this.composite = compile(gl, FULLSCREEN_VERT, COMPOSITE_FRAG);
+    this.sprite = compile(gl, SPRITE_VERT, SPRITE_FRAG);
+    this.present = compile(gl, FULLSCREEN_VERT, PRESENT_FRAG);
+    this.vao = gl.createVertexArray();
+  }
+
+  private target(): Target {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      this.pxW,
+      this.pxH,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      null,
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return { tex, fbo };
+  }
+
+  private release(t?: Target) {
+    if (!t) return;
+    this.gl.deleteTexture(t.tex);
+    this.gl.deleteFramebuffer(t.fbo);
+  }
+
+  private allocate() {
+    this.release(this.detail);
+    this.release(this.current);
+    this.release(this.previous);
+    this.detail = this.target();
+    this.current = this.target();
+    this.previous = this.target();
+  }
+
+  /** Sizes the canvas. `ptScale` is CSS pixels per point; the virtual screen follows. */
+  resize(cssW: number, cssH: number, ptScale: number, dpr: number) {
+    const pxW = Math.max(1, Math.round(cssW * dpr));
+    const pxH = Math.max(1, Math.round(cssH * dpr));
+    this.width = cssW / ptScale;
+    this.height = cssH / ptScale;
+    this.scale = ptScale * dpr;
+    if (pxW === this.pxW && pxH === this.pxH && this.detail) return;
+    this.pxW = pxW;
+    this.pxH = pxH;
+    this.canvas.width = pxW;
+    this.canvas.height = pxH;
+    this.allocate();
+    this.hasFrame = false;
+    this.needsBake = true;
+    this.dirty = true;
+    this.placeScenery();
+    this.validateVisitors();
+  }
+
+  // MARK: - Inputs
+
+  setTheme(theme: ThemeDefinition, settings: ThemeSettings, palette: Palette) {
+    const changed = this.theme?.id !== theme.id;
+    const crossfade = changed && this.hasFrame && !this.reducedMotion;
+    this.theme = theme;
+    this.palette = palette;
+    this.settings = settings;
+    this.recompute();
+    if (changed) {
+      this.respawnVisitors();
+      this.placeScenery();
+    }
+    if (crossfade) {
+      [this.current, this.previous] = [this.previous, this.current];
+      this.fadeStart = performance.now() / 1000;
+    }
+    this.needsBake = true;
+    this.dirty = true;
+  }
+
+  setSettings(settings: ThemeSettings) {
+    const visitorsChanged = settings.visitors !== this.settings.visitors;
+    this.settings = settings;
+    const before = this.params;
+    this.recompute();
+    if (
+      before.distance !== this.params.distance ||
+      before.windingAmplitude !== this.params.windingAmplitude
+    ) {
+      this.placeScenery();
+      this.validateVisitors();
+    }
+    if (visitorsChanged) this.syncVisitorSetting();
+    this.needsBake = true;
+    this.dirty = true;
+  }
+
+  setLight(palette: Palette, nightness: number, golden: number) {
+    this.palette = palette;
+    this.nightness = nightness;
+    this.golden = golden;
+    this.dirty = true;
+  }
+
+  setVisitorsAllowed(allowed: boolean) {
+    if (allowed === this.visitorsAllowed) return;
+    this.visitorsAllowed = allowed;
+    if (allowed) this.respawnVisitors();
+    else this.visitors = [];
+    this.dirty = true;
+  }
+
+  private recompute() {
+    this.params = terrainParams(this.theme, this.settings, this.rects.length);
+  }
+
+  /** New icon rects. With `animate`, land grows, sinks and slides over 600 ms. */
+  setRects(rects: DesktopRect[], animate: boolean) {
+    const now = performance.now() / 1000;
+    const anim = animate && !this.reducedMotion;
+    if (anim) this.addLayoutRipples(this.rects, rects, now);
+    this.rects = rects;
+    this.recompute();
+    this.animator.setTarget(
+      rects.map((r) => ({ id: r.id, rect: r.rect })),
+      now,
+      anim,
+    );
+    this.needsBake = true;
+    this.dirty = true;
+    this.pendingSettle = true;
+    this.validateVisitors();
+    this.placeScenery();
+  }
+
+  private addLayoutRipples(old: DesktopRect[], next: DesktopRect[], now: number) {
+    const oldById = new Map(old.map((r) => [r.id, r.rect]));
+    const newById = new Map(next.map((r) => [r.id, r.rect]));
+    const center = (r: Rect) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+    const base = (r: Rect) => Math.max(r.w, r.h) / 2 + this.params.distance;
+    const ring = (r: Rect, sign: number): Ripple => ({
+      ...center(r),
+      start: now,
+      sign,
+      base: base(r),
+      speed: 80,
+      life: 1.4,
+      strength: 1,
+    });
+    for (const [id, r] of newById) {
+      const was = oldById.get(id);
+      if (was) {
+        const a = center(was);
+        const b = center(r);
+        if (Math.hypot(a.x - b.x, a.y - b.y) >= this.animator.slideThreshold) {
+          this.ripples.push(ring(was, -1), ring(r, 1));
+        }
+      } else {
+        this.ripples.push(ring(r, 1));
+      }
+    }
+    for (const [id, r] of oldById) if (!newById.has(id)) this.ripples.push(ring(r, -1));
+    this.ripples = this.ripples.filter((x) => now - x.start < x.life).slice(-MAX_RIPPLES);
+  }
+
+  /** A small ring trailing the cursor, or a splash on click. */
+  addRipple(p: Point, splash: boolean) {
+    if (this.reducedMotion) return;
+    const now = performance.now() / 1000;
+    const r: Ripple = splash
+      ? { ...p, start: now, sign: 1, base: 4, speed: 110, life: 1.6, strength: 1 }
+      : { ...p, start: now, sign: 1, base: 2, speed: 36, life: 0.9, strength: 0.55 };
+    this.ripples = [...this.ripples.filter((x) => now - x.start < x.life), r].slice(-MAX_RIPPLES);
+    this.dirty = true;
+  }
+
+  private settledShapes(): TerrainShape[] {
+    return this.animator.settledRects.map((r) => shapeFromRect(r));
+  }
+
+  /** Coast distance before noise, minus the noise bound. */
+  private fieldSampler(): FieldSampler {
+    const shapes = this.settledShapes();
+    const params = this.params;
+    return (p) => fieldValue(p, shapes, params) - params.windingAmplitude;
+  }
+
+  /** True over open water or ground, clear of every icon and label. */
+  isOpen(p: Point): boolean {
+    const f = fieldValue(p, this.settledShapes(), this.params) - this.params.windingAmplitude;
+    return (
+      f > 6 &&
+      distanceToRects(
+        p,
+        this.rects.map((r) => r.rect),
+      ) > RULES.iconClearance
+    );
+  }
+
+  // MARK: - Visitors and scenery
+
+  private get visitorKind() {
+    return this.visitorsAllowed && this.settings.visitors ? this.theme.visitor : undefined;
+  }
+
+  respawnVisitors() {
+    const kind = this.visitorKind;
+    if (!kind) {
+      this.visitors = [];
+      return;
+    }
+    this.visitors = spawnVisitors(
+      kind,
+      2,
+      { w: this.width, h: this.height },
+      this.rects.map((r) => r.rect),
+      this.fieldSampler(),
+      this.params.seed,
+    );
+    this.visitorFade = 0;
+  }
+
+  private validateVisitors() {
+    if (!this.theme) return;
+    if (!this.visitorKind) {
+      this.visitors = [];
+      return;
+    }
+    const field = this.fieldSampler();
+    const rects = this.rects.map((r) => r.rect);
+    const ok =
+      this.visitors.length > 0 &&
+      this.visitors.every(
+        (v) =>
+          field(v) > RULES.openWater &&
+          distanceToRects(v, rects) > RULES.iconClearance &&
+          v.x < this.width &&
+          v.y < this.height,
+      );
+    if (!ok) this.respawnVisitors();
+  }
+
+  private syncVisitorSetting() {
+    if (!this.visitorKind) this.visitors = [];
+    else if (this.visitors.length === 0) this.respawnVisitors();
+  }
+
+  private placeScenery() {
+    if (!this.theme || this.theme.decorations.length === 0) {
+      this.decorations = [];
+      return;
+    }
+    const shapes = this.settledShapes();
+    const params = this.params;
+    const count = Math.max(4, Math.min(28, Math.floor((this.width * this.height) / 90_000)));
+    let seed = params.seed;
+    for (const r of this.animator.settledRects) {
+      seed = Math.imul(seed ^ Math.round(r.x + r.w / 2), 0x01000193) ^ Math.round(r.y + r.h / 2);
+    }
+    this.decorations = placeDecorations(
+      this.theme.decorations,
+      count,
+      { w: this.width, h: this.height },
+      this.rects.map((r) => r.rect),
+      (p) => fieldValue(p, shapes, params),
+      params.windingAmplitude,
+      seed >>> 0,
+    );
+  }
+
+  private steerFor(v: Visitor): Point | null {
+    if (!this.steerTarget) return this.steering;
+    const dx = this.steerTarget.x - v.x;
+    const dy = this.steerTarget.y - v.y;
+    const d = Math.hypot(dx, dy);
+    return d < 6 ? { x: 0, y: 0 } : { x: dx / d, y: dy / d };
+  }
+
+  private stepVisitors(dt: number) {
+    if (this.visitors.length === 0 || dt <= 0) return;
+    this.visitorFade = Math.min(1, this.visitorFade + dt / 0.8);
+    const field = this.fieldSampler();
+    const bounds = { w: this.width, h: this.height };
+    const rects = this.rects.map((r) => r.rect);
+    if (this.cursor) {
+      const reach = 90;
+      for (const v of this.visitors) {
+        const dx = v.x - this.cursor.x;
+        const dy = v.y - this.cursor.y;
+        const d = Math.hypot(dx, dy);
+        if (d < reach && d > 0) {
+          let delta = (Math.atan2(dy, dx) - v.heading) % (2 * Math.PI);
+          if (delta > Math.PI) delta -= 2 * Math.PI;
+          if (delta < -Math.PI) delta += 2 * Math.PI;
+          v.heading += delta * Math.min(1, 6 * dt * (1 - d / reach));
+        }
+      }
+    }
+    this.visitors = this.visitors.map((v, i) => {
+      const steer = i === 0 ? this.steerFor(v) : null;
+      if (steer) return steerVisitor(v, steer, dt, bounds, rects, field);
+      // Reduced motion: only the visitor someone is steering moves.
+      if (this.reducedMotion) return v;
+      return stepVisitor(v, dt, bounds, rects, field, this.visitorRng);
+    });
+  }
+
+  // MARK: - Island names
+
+  /** Islands holding exactly one folder get its name in the water beside them. */
+  islandLabels(measure: (text: string) => { w: number; h: number }): IslandLabel[] {
+    if (!this.theme || this.theme.generator !== "shore" || this.rects.length === 0) return [];
+    const bounds = this.rects.map((r) => r.rect);
+    const groups = islandGroups(bounds, 2 * this.params.distance);
+    const shapes = bounds.map((r) => shapeFromRect(r));
+    const out: IslandLabel[] = [];
+    for (const group of groups) {
+      const folders = group.filter((i) => this.rects[i]!.folder);
+      if (folders.length !== 1) continue;
+      const name = this.rects[folders[0]!]!.name;
+      const box = group.map((i) => bounds[i]!).reduce(unionRect);
+      const size = measure(name);
+      const gap = this.params.distance + 30;
+      const candidates = [
+        { x: box.x + box.w / 2 - size.w / 2, y: box.y + box.h + gap },
+        { x: box.x + box.w + gap, y: box.y + box.h / 2 - size.h / 2 },
+        { x: box.x - gap - size.w, y: box.y + box.h / 2 - size.h / 2 },
+        { x: box.x + box.w / 2 - size.w / 2, y: box.y - gap - size.h },
+      ];
+      for (const c of candidates) {
+        const inside =
+          c.x >= 8 &&
+          c.y >= 30 &&
+          c.x + size.w <= this.width - 8 &&
+          c.y + size.h <= this.height - 8;
+        if (!inside) continue;
+        const corners = [
+          { x: c.x, y: c.y },
+          { x: c.x + size.w, y: c.y },
+          { x: c.x, y: c.y + size.h },
+          { x: c.x + size.w, y: c.y + size.h },
+        ];
+        if (
+          corners.every(
+            (p) => fieldValue(p, shapes, this.params) - this.params.windingAmplitude > 16,
+          )
+        ) {
+          out.push({ text: name, ...c });
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  // MARK: - Loop
+
+  setActive(active: boolean) {
+    if (active === this.active) return;
+    this.active = active;
+    if (active && !this.lost) {
+      this.lastTime = performance.now() / 1000;
+      this.loop();
+    } else {
+      cancelAnimationFrame(this.raf);
+    }
+  }
+
+  private loop = () => {
+    this.raf = requestAnimationFrame(this.loop);
+    const now = performance.now() / 1000;
+    const dt = Math.min(0.1, now - this.lastTime);
+    this.lastTime = now;
+    if (!this.reducedMotion || this.steering || this.steerTarget) this.stepVisitors(dt);
+    this.frame(now);
+  };
+
+  private frame(now: number) {
+    const animating = this.animator.isAnimating(now);
+    this.ripples = this.ripples.filter((r) => now - r.start < r.life);
+    const fading = this.fadeStart >= 0 && now - this.fadeStart < CROSSFADE;
+    const moving =
+      !this.reducedMotion ||
+      animating ||
+      this.ripples.length > 0 ||
+      fading ||
+      this.visitors.length > 0;
+    if (!moving && !this.dirty && !this.needsBake && !this.bakedWhileAnimating) return;
+    this.dirty = false;
+    const gl = this.gl;
+    gl.bindVertexArray(this.vao);
+    gl.viewport(0, 0, this.pxW, this.pxH);
+    gl.disable(gl.BLEND);
+
+    if (this.needsBake || animating || this.bakedWhileAnimating) {
+      this.encodeBake(now);
+      this.bakedWhileAnimating = animating;
+      this.needsBake = false;
+      if (!animating) this.animator.prune(now);
+    }
+    if (!animating && this.pendingSettle) {
+      this.pendingSettle = false;
+      this.onSettle?.();
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.current.fbo);
+    this.encodeComposite(now);
+    this.encodeSprites(now);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.BLEND);
+    const p = this.present;
+    gl.useProgram(p.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.current.tex);
+    gl.uniform1i(p.u.uCurrent!, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.previous.tex);
+    gl.uniform1i(p.u.uPrevious!, 1);
+    const fade = this.fadeStart < 0 ? 1 : Math.min(1, (now - this.fadeStart) / CROSSFADE);
+    if (fade >= 1) this.fadeStart = -1;
+    gl.uniform1f(p.u.uFade!, fade);
+    gl.uniform1f(p.u.uCellPx!, this.params.pixelCell * this.scale);
+    gl.uniform2f(p.u.uSize!, this.pxW, this.pxH);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (!this.hasFrame) this.onFirstFrame?.();
+    this.hasFrame = true;
+  }
+
+  private seedOffset(): [number, number] {
+    return [(this.params.seed & 0xffff) * 0.37, (this.params.seed >>> 16) * 0.53];
+  }
+
+  private encodeBake(now: number) {
+    const gl = this.gl;
+    const shapes = this.animator.shapes(now).slice(0, MAX_SHAPES);
+    const s = this.scale;
+    const packed = new Float32Array(MAX_SHAPES * 4);
+    const ts = new Float32Array(MAX_SHAPES);
+    shapes.forEach((sh, i) => {
+      packed.set([sh.cx * s, sh.cy * s, sh.hw * s, sh.hh * s], i * 4);
+      ts[i] = sh.t;
+    });
+    const b = this.bake;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.detail.fbo);
+    gl.useProgram(b.program);
+    gl.uniform2f(b.u.uSize!, this.pxW, this.pxH);
+    gl.uniform1i(b.u.uCount!, shapes.length);
+    gl.uniform4fv(b.u.uShapes!, packed);
+    gl.uniform4fv(b.u.uT!, ts);
+    gl.uniform1f(b.u.uScale!, s);
+    gl.uniform1f(b.u.uDistance!, this.params.distance);
+    gl.uniform1f(b.u.uAmp!, this.params.windingAmplitude);
+    gl.uniform1f(b.u.uK!, this.params.smoothingK);
+    gl.uniform1f(b.u.uCorner!, this.params.cornerRadius);
+    gl.uniform2f(b.u.uSeedOffset!, ...this.seedOffset());
+    gl.uniform1i(b.u.uGenerator!, GENERATOR_INDEX[this.theme.generator]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  private encodeComposite(now: number) {
+    const gl = this.gl;
+    const c = this.composite;
+    const u = c.u;
+    gl.useProgram(c.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.detail.tex);
+    gl.uniform1i(u.uDetail!, 0);
+    const pal = this.palette;
+    gl.uniform3f(u.uPlate!, pal.plate.r, pal.plate.g, pal.plate.b);
+    gl.uniform3f(u.uEdge!, pal.edge.r, pal.edge.g, pal.edge.b);
+    gl.uniform3f(u.uLine!, pal.line.r, pal.line.g, pal.line.b);
+    gl.uniform3f(u.uNear!, pal.near.r, pal.near.g, pal.near.b);
+    gl.uniform3f(u.uFar!, pal.far.r, pal.far.g, pal.far.b);
+    gl.uniform3f(u.uAccent!, pal.accent.r, pal.accent.g, pal.accent.b);
+    gl.uniform3f(u.uShadow!, pal.shadow.r, pal.shadow.g, pal.shadow.b);
+    gl.uniform1f(u.uTime!, now % 3600);
+    gl.uniform1f(u.uScale!, this.scale);
+    gl.uniform1f(u.uBrightness!, this.settings.brightness / 100);
+    gl.uniform1i(u.uGenerator!, GENERATOR_INDEX[this.theme.generator]);
+    gl.uniform1i(u.uStyle!, STYLE_INDEX[this.theme.style]);
+    gl.uniform1f(u.uBandPlate!, this.params.bands.plate);
+    gl.uniform1f(u.uBandLine!, this.params.bands.line);
+    gl.uniform1f(u.uBandNear!, this.params.bands.near);
+    gl.uniform1f(u.uShallowsExtra!, this.params.shallowsExtra);
+    gl.uniform1f(u.uCloudCover!, this.settings.cloudCover / 100);
+    gl.uniform2f(u.uSeedOffset!, ...this.seedOffset());
+    gl.uniform2f(u.uSize!, this.pxW, this.pxH);
+    gl.uniform1i(u.uAnimate!, this.reducedMotion ? 0 : 1);
+    gl.uniform1f(u.uPixelCell!, this.params.pixelCell);
+    const ra = new Float32Array(MAX_RIPPLES * 4);
+    const rb = new Float32Array(MAX_RIPPLES * 4);
+    this.ripples.forEach((r, i) => {
+      ra.set([r.x * this.scale, r.y * this.scale, Math.max(0, now - r.start), r.sign], i * 4);
+      rb.set([r.base, r.speed, r.life, r.strength], i * 4);
+    });
+    gl.uniform1i(u.uRippleCount!, this.ripples.length);
+    gl.uniform4fv(u.uRippleA!, ra);
+    gl.uniform4fv(u.uRippleB!, rb);
+    gl.uniform1f(u.uNightness!, this.nightness);
+    gl.uniform1f(u.uGolden!, this.golden);
+    const cur = this.cursor;
+    gl.uniform2f(u.uCursor!, cur ? cur.x * this.scale : -9999, cur ? cur.y * this.scale : -9999);
+    gl.uniform1f(u.uCursorActive!, cur ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  private encodeSprites(now: number) {
+    if (this.visitors.length === 0 && this.decorations.length === 0) return;
+    const gl = this.gl;
+    const p = this.sprite;
+    const u = p.u;
+    const cell = this.params.pixelCell * this.scale;
+    const pixel = cell >= 1.5;
+    const snap = (x: number) => (pixel ? Math.round(x / cell) * cell : x);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(p.program);
+    gl.uniform2f(u.uViewport!, this.pxW, this.pxH);
+    gl.uniform1f(u.uCellPx!, cell);
+    gl.uniform1f(u.uNightness!, this.nightness);
+    gl.uniform1f(u.uSpriteScale!, this.scale);
+    const draw = (
+      x: number,
+      y: number,
+      heading: number,
+      phase: number,
+      half: number,
+      kind: number,
+      alpha: number,
+    ) => {
+      gl.uniform2f(u.uCenter!, snap(x * this.scale), snap(y * this.scale));
+      gl.uniform1f(u.uHeading!, heading);
+      gl.uniform1f(u.uPhase!, phase);
+      gl.uniform1f(u.uHalf!, half * this.scale);
+      gl.uniform1i(u.uKind!, kind);
+      gl.uniform1f(u.uAlpha!, alpha);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+    // Scenery first, so visitors pass over it.
+    for (const d of this.decorations) {
+      const sways = d.kind === "palm" || d.kind === "reed";
+      const t = this.reducedMotion ? 0 : now;
+      const phase = sways ? (pixel ? Math.floor((t + d.phase) * 4) / 4 : t + d.phase) : d.phase;
+      const half = DECORATION_SIZE[d.kind] * d.scale * 1.5 * (pixel ? 1.4 : 1);
+      draw(d.x, d.y, ROTATES[d.kind] ? d.rotation : 0, phase, half, SPRITE_INDEX[d.kind], 1);
+    }
+    for (const v of this.visitors) {
+      const heading = pixel ? Math.round(v.heading / (Math.PI / 4)) * (Math.PI / 4) : v.heading;
+      const phase = pixel ? Math.floor(v.phase * 8) / 8 : v.phase;
+      const half = VISITOR_SPRITE[v.kind] * (pixel ? 1.4 : 1);
+      const alpha = pixel ? (this.visitorFade >= 0.5 ? 1 : 0) : this.visitorFade;
+      draw(v.x, v.y, heading, phase, half, SPRITE_INDEX[v.kind], alpha);
+    }
+    gl.disable(gl.BLEND);
+  }
+
+  destroy() {
+    this.setActive(false);
+    const ext = this.gl.getExtension("WEBGL_lose_context");
+    ext?.loseContext();
+  }
+}

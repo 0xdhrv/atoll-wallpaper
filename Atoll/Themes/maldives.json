@@ -1,0 +1,23 @@
+{
+  "id": "maldives",
+  "name": "Maldives",
+  "generator": "shore",
+  "priority": "P1",
+  "palette": {
+    "plate": "#837058",
+    "edge": "#D9CDB4",
+    "line": "#FFFFFF",
+    "near": "#A6ECE4",
+    "far": "#5CCBCF",
+    "accent": "#FFFFFF",
+    "shadow": "#2E8E98"
+  },
+  "bands": {
+    "plate": -12,
+    "line": 8,
+    "near": 110
+  },
+  "decorations": [
+    "coral"
+  ]
+}

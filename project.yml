@@ -1,0 +1,77 @@
+name: Atoll
+options:
+  bundleIdPrefix: app.atoll
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    ARCHS: "$(ARCHS_STANDARD)"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "-"
+    DEAD_CODE_STRIPPING: YES
+packages:
+  AtollCore:
+    path: .
+targets:
+  Atoll:
+    type: application
+    platform: macOS
+    sources:
+      - path: Atoll
+        excludes:
+          - "Core/**"
+          - "Themes/**"
+          - "Render/Shaders/**"
+          - "Resources/AppIcon.icon"
+          - "Resources/DmgBackground.svg"
+      # Shaders ship as source (.msl) and compile at launch, so building needs no Metal toolchain.
+      - path: Atoll/Render/Shaders/Terrain.msl
+        buildPhase: resources
+      - path: Atoll/Themes
+        type: folder
+        buildPhase: resources
+      # Icon Composer document. Xcode renders the Liquid Glass icon for macOS 26+
+      # and a flat AppIcon.icns for macOS 14 and 15 from it.
+      - path: Atoll/Resources/AppIcon.icon
+        type: file
+        buildPhase: resources
+    dependencies:
+      - package: AtollCore
+    info:
+      path: Atoll/Resources/Info.plist
+      properties:
+        CFBundleName: Atoll
+        CFBundleDisplayName: Atoll
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSUIElement: true
+        LSMinimumSystemVersion: "14.0"
+        LSApplicationCategoryType: public.app-category.utilities
+        NSAppleEventsUsageDescription: Atoll reads the positions of your desktop icons to draw land around them.
+        NSHumanReadableCopyright: "© 2026 Dhruv Suthar"
+    entitlements:
+      path: Atoll/Resources/Atoll.entitlements
+      properties:
+        com.apple.security.automation.apple-events: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.atoll.Atoll
+        # Release builds take these from scripts/release.sh (ATOLL_VERSION, ATOLL_BUILD).
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        MTL_FAST_MATH: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      configs:
+        Release:
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+          SWIFT_COMPILATION_MODE: wholemodule
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          # Notarization needs a secure timestamp and rejects get-task-allow,
+          # which Xcode adds to the entitlements unless told not to.
+          OTHER_CODE_SIGN_FLAGS: "--timestamp"
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO

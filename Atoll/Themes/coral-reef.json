@@ -1,0 +1,25 @@
+{
+  "id": "coral-reef",
+  "name": "Coral Reef",
+  "generator": "shore",
+  "priority": "P1",
+  "visitor": "turtle",
+  "decorations": [
+    "coral",
+    "rock"
+  ],
+  "palette": {
+    "plate": "#8A6A4A",
+    "edge": "#CDB48A",
+    "line": "#FFFFFF",
+    "near": "#5FE0D6",
+    "far": "#1B8FB0",
+    "accent": "#FFE9A8",
+    "shadow": "#0B4E66"
+  },
+  "bands": {
+    "plate": -12,
+    "line": 8,
+    "near": 90
+  }
+}

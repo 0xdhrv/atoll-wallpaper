@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://json.schemastore.org/lefthook.json
+# https://lefthook.dev. Hooks install via `pnpm install` (the `prepare` script).
+# Lefthook is the only hook manager here: don't enable `vp hooks`/`vp config` hooks or Husky.
+#
+# Hooks are a convenience; CI is the gate. Skip all: `git commit --no-verify` or
+# `LEFTHOOK=0 git push`. Skip one job: `LEFTHOOK_EXCLUDE=test git push`.
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: format
+      glob: "*.{js,jsx,mjs,cjs,ts,tsx,astro,json,jsonc,css,md,yml,yaml}"
+      run: pnpm exec vp fmt --no-error-on-unmatched-pattern {staged_files}
+      stage_fixed: true
+
+    - name: lint
+      glob: "*.{js,jsx,mjs,cjs,ts,tsx,astro}"
+      run: pnpm exec vp lint --fix --no-error-on-unmatched-pattern {staged_files}
+      stage_fixed: true
+
+    # gitleaks isn't an npm package; the wrapper skips with an install hint when it's missing.
+    - name: secrets
+      run: node scripts/optional-tool.mjs gitleaks git --pre-commit --staged --redact --no-banner
+
+pre-push:
+  parallel: true
+  jobs:
+    - name: typecheck
+      glob: "*.{ts,tsx,mts,mjs,astro,json}"
+      run: pnpm run typecheck
+      skip: [merge, rebase]
+
+    - name: test
+      glob: "*.{ts,tsx,mts,mjs,astro}"
+      run: pnpm exec vp test run
+      skip: [merge, rebase]
+
+    # Fails on a `fail` verdict for findings this branch introduces against main
+    # (the merge-base with origin/main, or FALLOW_AUDIT_BASE when set).
+    - name: audit
+      glob: "*.{js,jsx,mjs,cjs,ts,tsx,astro,css,json}"
+      run: pnpm exec fallow audit
+      skip: [merge, rebase]
+
+commit-msg:
+  jobs:
+    - name: commitlint
+      run: pnpm exec commitlint --edit {1}

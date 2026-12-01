@@ -1,0 +1,26 @@
+{
+  "id": "koi-pond",
+  "name": "Koi Pond",
+  "generator": "shore",
+  "priority": "P1",
+  "visitor": "koi",
+  "decorations": [
+    "lilyPad",
+    "reed",
+    "rock"
+  ],
+  "palette": {
+    "plate": "#5B6B57",
+    "edge": "#7C8A6E",
+    "line": "#DDE8D2",
+    "near": "#3E7A6A",
+    "far": "#24574C",
+    "accent": "#F2E6B8",
+    "shadow": "#102A24"
+  },
+  "bands": {
+    "plate": -12,
+    "line": 6,
+    "near": 50
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "id": "hand-drawn",
+  "name": "Hand-drawn",
+  "generator": "shore",
+  "priority": "P2",
+  "style": "ink",
+  "palette": {
+    "plate": "#7F6B4F",
+    "edge": "#9C8564",
+    "line": "#2A2622",
+    "near": "#ECE5D2",
+    "far": "#E4DBC3",
+    "accent": "#3A342C",
+    "shadow": "#2A2622"
+  },
+  "decorations": [
+    "rock"
+  ]
+}

@@ -1,0 +1,11 @@
+.build/
+Atoll.xcodeproj/
+*.xcuserstate
+DerivedData/
+dist/
+.DS_Store
+.wrangler/
+.claude/settings.local.json
+.claude/.cc-writes/
+*.dSYM.zip
+.swiftpm/

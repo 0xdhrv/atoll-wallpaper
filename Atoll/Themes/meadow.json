@@ -1,0 +1,28 @@
+{
+  "id": "meadow",
+  "name": "Meadow",
+  "generator": "canopy",
+  "priority": "P0",
+  "visitor": "kiteFlier",
+  "palette": {
+    "plate": "#627189",
+    "edge": "#8A98AF",
+    "line": "#D3DBE7",
+    "near": "#72A54D",
+    "far": "#5C903D",
+    "accent": "#8DBE5E",
+    "shadow": "#2E4A22"
+  },
+  "dusk": {
+    "plate": "#4E5A70",
+    "edge": "#66728A",
+    "line": "#A9B4C6",
+    "near": "#3F6A3A",
+    "far": "#2F5530",
+    "accent": "#5E8A4A",
+    "shadow": "#16261A"
+  },
+  "decorations": [
+    "flower"
+  ]
+}

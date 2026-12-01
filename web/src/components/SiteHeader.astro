@@ -1,0 +1,18 @@
+---
+import { SITE_NAME } from "astro:env/client";
+
+import { SoundToggle } from "@/components/atoll/SoundToggle";
+import { ThemeToggle } from "@/components/ThemeToggle";
+---
+
+<header class="full-bleed-wrapper pt-(--site-top-offset)">
+  <div class="flex items-center justify-between gap-4">
+    <a class="font-pixel text-xl text-link" href="/">
+      {SITE_NAME}
+    </a>
+    <div class="flex items-center">
+      <SoundToggle client:load />
+      <ThemeToggle client:load />
+    </div>
+  </div>
+</header>

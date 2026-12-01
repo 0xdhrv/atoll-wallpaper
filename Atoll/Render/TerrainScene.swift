@@ -1,0 +1,626 @@
+import AppKit
+import AtollCore
+import Metal
+import QuartzCore
+
+/// Everything needed to draw one screen's terrain into a texture: the baked
+/// field, the coast detail, visitors and the overlay. Used by host windows,
+/// the live preview, thumbnails and exports.
+@MainActor
+final class TerrainScene {
+    private let ctx = MetalContext.shared
+
+    private(set) var screen: ScreenGeometry
+    private(set) var theme: ThemeDefinition
+    private(set) var palette: ThemePalette
+    private(set) var settings: ThemeSettings
+    private(set) var params: TerrainParams
+
+    private var animator = TerrainAnimator()
+    private var rects: [IconRect] = []
+    private var items: [String: DesktopItem] = [:]
+    private var itemCount = 0
+
+    private var fieldTex: MTLTexture?
+    private var detailTex: MTLTexture?
+    private var overlayTex: MTLTexture?
+    private var needsBake = true
+    private var needsOverlay = true
+    private var bakedWhileAnimating = false
+
+    // Foam rings: land rising or sinking, the cursor's wake, clicks.
+    struct Ripple {
+        var center: CGPoint
+        var start: Double
+        /// +1 expands, -1 contracts.
+        var sign: Float
+        /// Start radius in points.
+        var base: Float
+        var speed: Float = 80
+        var life: Double = 1.4
+        var strength: Float = 1
+    }
+    private var ripples: [Ripple] = []
+    static let maxRipples = 16
+
+    // Time of day and the cursor.
+    var lighting: Lighting = .fullDay
+    /// Cursor in screen-local pixels while it is over bare desktop.
+    var cursor: CGPoint?
+
+    // Still scenery.
+    private(set) var decorations: [Decoration] = []
+
+    // Visitors
+    private(set) var visitors: [Visitor] = []
+    var visitorsAllowed = true
+    private var visitorRng = SplitMix64(seed: 1)
+    private var visitorFade: Double = 1
+    /// Play mode: steering input in -1...1 for the first visitor.
+    var steering: SIMD2<Double>?
+
+    // Options
+    var namedIslands = false { didSet { if oldValue != namedIslands { needsOverlay = true } } }
+    /// Share exports draw neutral squares where icons are, never filenames.
+    var drawPlaceholders = false { didSet { if oldValue != drawPlaceholders { needsOverlay = true } } }
+    var outlines: [CGRect] = []
+
+    init(screen: ScreenGeometry, theme: ThemeDefinition, palette: ThemePalette, settings: ThemeSettings) {
+        self.screen = screen
+        self.theme = theme
+        self.palette = palette
+        self.settings = settings
+        self.params = terrainParams(theme: theme, settings: settings, screen: screen, itemCount: 0)
+        animator.slideThreshold = 120 * Double(screen.scale)
+        allocateTextures()
+    }
+
+    var pixelSize: CGSize { screen.pixelSize }
+
+    // MARK: - Inputs
+
+    func setScreen(_ screen: ScreenGeometry) {
+        guard screen != self.screen else { return }
+        let resized = screen.pixelSize != self.screen.pixelSize
+        self.screen = screen
+        animator.slideThreshold = 120 * Double(screen.scale)
+        recomputeParams()
+        if resized { allocateTextures() }
+        needsBake = true
+        needsOverlay = true
+    }
+
+    func setTheme(_ theme: ThemeDefinition, palette: ThemePalette, settings: ThemeSettings) {
+        let themeChanged = theme.id != self.theme.id
+        self.theme = theme
+        self.palette = palette
+        self.settings = settings
+        recomputeParams()
+        if themeChanged {
+            respawnVisitors()
+            placeScenery()
+        }
+        needsBake = true
+        needsOverlay = true
+    }
+
+    /// True over open water or ground, clear of every icon and label.
+    func isOpen(at p: CGPoint) -> Bool {
+        let f = fieldValue(at: p, shapes: settledShapes(), params: params) - params.windingAmplitude
+        return f > 6 && distanceToRects(p, rects: rects.map(\.bounds), scale: Double(screen.scale)) > VisitorRules.iconClearance
+    }
+
+    /// New colours only (time of day): no re-bake, no new visitors.
+    func setPalette(_ palette: ThemePalette) {
+        self.palette = palette
+    }
+
+    /// New rects for this screen. With `animate`, land grows, sinks and slides
+    /// over 600 ms; otherwise it jumps.
+    func setRects(_ newRects: [IconRect], items: [DesktopItem], now: Double, animate: Bool) {
+        if animate { addRipples(old: rects, new: newRects, now: now) }
+        rects = newRects
+        self.items = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        itemCount = items.count
+        recomputeParams()
+
+        var targets: [(id: String, rect: CGRect)]
+        if newRects.count > 512 {
+            let cells = capRects(newRects.map(\.bounds), maxCount: 512, cellPixels: 64 * screen.scale)
+            targets = cells.map { (id: "cell:\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width))", rect: $0) }
+        } else {
+            targets = newRects.map { (id: $0.itemID, rect: $0.bounds) }
+        }
+        animator.setTarget(targets, now: now, animate: animate)
+        needsBake = true
+        needsOverlay = true
+        validateVisitors()
+        placeScenery()
+    }
+
+    /// Scatters the theme's decorations over the settled layout.
+    func placeScenery() {
+        guard !theme.decorations.isEmpty else {
+            decorations = []
+            return
+        }
+        let shapes = settledShapes()
+        let params = params
+        let area = Double(pixelSize.width * pixelSize.height) / Double(screen.scale * screen.scale)
+        let count = max(4, min(28, Int(area / 90_000)))
+        var h = StableHasher()
+        h.combine(theme.id)
+        for r in animator.settledRects { h.combine(Int64(r.midX)); h.combine(Int64(r.midY)) }
+        decorations = placeDecorations(
+            kinds: theme.decorations, count: count, bounds: CGRect(origin: .zero, size: pixelSize),
+            rects: rects.map(\.bounds), scale: Double(screen.scale),
+            field: { fieldValue(at: $0, shapes: shapes, params: params) },
+            amplitude: params.windingAmplitude, seed: h.value
+        )
+    }
+
+    private func addRipples(old: [IconRect], new: [IconRect], now: Double) {
+        let oldByID = Dictionary(old.map { ($0.itemID, $0.bounds) }, uniquingKeysWith: { a, _ in a })
+        let newByID = Dictionary(new.map { ($0.itemID, $0.bounds) }, uniquingKeysWith: { a, _ in a })
+        func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
+        func base(_ r: CGRect) -> Float { Float(Double(max(r.width, r.height)) / 2 / Double(screen.scale) + params.distance) }
+        for (id, r) in newByID {
+            if let was = oldByID[id] {
+                if hypot(Double(was.midX - r.midX), Double(was.midY - r.midY)) >= animator.slideThreshold {
+                    ripples.append(Ripple(center: center(was), start: now, sign: -1, base: base(was)))
+                    ripples.append(Ripple(center: center(r), start: now, sign: 1, base: base(r)))
+                }
+            } else {
+                ripples.append(Ripple(center: center(r), start: now, sign: 1, base: base(r)))
+            }
+        }
+        for (id, r) in oldByID where newByID[id] == nil {
+            ripples.append(Ripple(center: center(r), start: now, sign: -1, base: base(r)))
+        }
+        ripples = Array(ripples.filter { now - $0.start < $0.life }.suffix(Self.maxRipples))
+    }
+
+    /// Interaction: a small ring trailing the cursor, or a splash on click.
+    func addRipple(at p: CGPoint, now: Double, splash: Bool) {
+        let r = splash
+            ? Ripple(center: p, start: now, sign: 1, base: 4, speed: 110, life: 1.6, strength: 1)
+            : Ripple(center: p, start: now, sign: 1, base: 2, speed: 36, life: 0.9, strength: 0.55)
+        ripples = Array((ripples.filter { now - $0.start < $0.life } + [r]).suffix(Self.maxRipples))
+    }
+
+    func finishTransitions(now: Double) {
+        ripples.removeAll()
+        animator.finishAll(now: now)
+        needsBake = true
+    }
+
+    func isAnimating(at now: Double) -> Bool {
+        animator.isAnimating(at: now) || ripples.contains { now - $0.start < $0.life }
+    }
+
+    private func recomputeParams() {
+        params = terrainParams(theme: theme, settings: settings, screen: screen, itemCount: itemCount)
+    }
+
+    // MARK: - Textures
+
+    private func allocateTextures() {
+        let w = max(1, Int(pixelSize.width)), h = max(1, Int(pixelSize.height))
+        let fd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: (w + 3) / 4, height: (h + 3) / 4, mipmapped: false)
+        fd.usage = [.shaderRead, .shaderWrite]
+        fd.storageMode = .private
+        fieldTex = ctx.device.makeTexture(descriptor: fd)
+        let dd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: w, height: h, mipmapped: false)
+        dd.usage = [.shaderRead, .shaderWrite]
+        dd.storageMode = .private
+        detailTex = ctx.device.makeTexture(descriptor: dd)
+        overlayTex = nil
+        needsBake = true
+        needsOverlay = true
+    }
+
+    // MARK: - Encoding
+
+    /// Draws the scene into `target` (same pixel size as the screen).
+    func encode(into target: MTLTexture, commandBuffer: MTLCommandBuffer, time: Double, animateWater: Bool) {
+        let animating = animator.isAnimating(at: time)
+        ripples.removeAll { time - $0.start >= $0.life }
+        if needsBake || animating || bakedWhileAnimating {
+            bake(commandBuffer: commandBuffer, time: time)
+            bakedWhileAnimating = animating
+            needsBake = false
+            if !animating { animator.prune(now: time) }
+        }
+        if needsOverlay && !animating {
+            rebuildOverlay(time: time)
+            needsOverlay = false
+        }
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass), let detailTex else { return }
+
+        var u = compositeUniforms(time: time, animate: animateWater)
+        enc.setRenderPipelineState(ctx.composite)
+        enc.setFragmentTexture(detailTex, index: 0)
+        enc.setFragmentTexture(overlayTex ?? detailTex, index: 1)
+        enc.setFragmentBytes(&u, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
+        var gpuRipples = ripples.map {
+            RippleGPU(center: SIMD2(Float($0.center.x), Float($0.center.y)), age: Float(max(0, time - $0.start)),
+                      sign: $0.sign, base: $0.base, speed: $0.speed, life: Float($0.life), strength: $0.strength)
+        }
+        if gpuRipples.isEmpty { gpuRipples = [RippleGPU(center: .zero, age: 99, sign: 1, base: 0, speed: 0, life: 1, strength: 0)] }
+        enc.setFragmentBytes(&gpuRipples, length: MemoryLayout<RippleGPU>.stride * gpuRipples.count, index: 1)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        encodeVisitors(enc, time: time)
+
+        if !outlines.isEmpty {
+            var gpu = outlines.map { OutlineGPU(rect: SIMD4(Float($0.minX), Float($0.minY), Float($0.width), Float($0.height))) }
+            var count = UInt32(gpu.count)
+            let buf = ctx.device.makeBuffer(bytes: &gpu, length: MemoryLayout<OutlineGPU>.stride * gpu.count, options: .storageModeShared)
+            enc.setRenderPipelineState(ctx.outline)
+            enc.setFragmentBuffer(buf, offset: 0, index: 0)
+            enc.setFragmentBytes(&count, length: 4, index: 1)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        enc.endEncoding()
+    }
+
+    private func seedOffset() -> SIMD2<Float> {
+        SIMD2(Float(params.seed & 0xffff) * 0.37, Float(params.seed >> 16) * 0.53)
+    }
+
+    private func compositeUniforms(time: Double, animate: Bool) -> CompositeUniforms {
+        CompositeUniforms(
+            plate: palette.plate.simd, edge: palette.edge.simd, line: palette.line.simd,
+            near: palette.near.simd, far: palette.far.simd, accent: palette.accent.simd, shadow: palette.shadow.simd,
+            time: Float(time.truncatingRemainder(dividingBy: 3600)),
+            scale: Float(screen.scale),
+            brightness: Float(settings.brightness / 100),
+            generator: theme.generator.gpuIndex,
+            style: theme.style.gpuIndex,
+            bandPlate: Float(params.bands.plate),
+            bandLine: Float(params.bands.line),
+            bandNear: Float(params.bands.near),
+            shallowsExtra: Float(params.shallowsExtra),
+            cloudCover: Float(settings.cloudCover / 100),
+            seedOffset: seedOffset(),
+            size: SIMD2(Float(pixelSize.width), Float(pixelSize.height)),
+            hasOverlay: overlayTex == nil ? 0 : 1,
+            animate: animate ? 1 : 0,
+            pixelCell: Float(settings.pixelCell),
+            rippleCount: UInt32(ripples.count),
+            nightness: Float(lighting.nightness),
+            golden: Float(lighting.golden),
+            cursor: SIMD2(Float(cursor?.x ?? -9999), Float(cursor?.y ?? -9999)),
+            cursorActive: cursor == nil ? 0 : 1
+        )
+    }
+
+    private func bake(commandBuffer: MTLCommandBuffer, time: Double) {
+        guard let fieldTex, let detailTex, let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        let shapes = animator.shapes(at: time)
+        var gpu = shapes.map {
+            ShapeGPU(center: SIMD2(Float($0.center.x), Float($0.center.y)),
+                     halfSize: SIMD2(Float($0.halfSize.width), Float($0.halfSize.height)),
+                     t: Float($0.t))
+        }
+        // A fresh buffer per bake, so a frame in flight never sees the next frame's shapes.
+        let shapeBuffer = gpu.isEmpty
+            ? ctx.emptyBuffer
+            : ctx.device.makeBuffer(bytes: &gpu, length: MemoryLayout<ShapeGPU>.stride * gpu.count, options: .storageModeShared)
+        var bu = BakeUniforms(
+            count: UInt32(gpu.count), scale: Float(screen.scale), distance: Float(params.distance),
+            amp: Float(params.windingAmplitude), k: Float(params.smoothingK), corner: Float(params.cornerRadius), texelPixels: 4
+        )
+        enc.setComputePipelineState(ctx.bakeField)
+        enc.setTexture(fieldTex, index: 0)
+        enc.setBytes(&bu, length: MemoryLayout<BakeUniforms>.stride, index: 0)
+        enc.setBuffer(shapeBuffer, offset: 0, index: 1)
+        dispatch(enc, ctx.bakeField, width: fieldTex.width, height: fieldTex.height)
+
+        var du = DetailUniforms(
+            scale: Float(screen.scale), amp: Float(params.windingAmplitude), seedOffset: seedOffset(),
+            generator: theme.generator.gpuIndex, texelPixels: 4
+        )
+        enc.setComputePipelineState(ctx.bakeDetail)
+        enc.setTexture(fieldTex, index: 0)
+        enc.setTexture(detailTex, index: 1)
+        enc.setBytes(&du, length: MemoryLayout<DetailUniforms>.stride, index: 0)
+        dispatch(enc, ctx.bakeDetail, width: detailTex.width, height: detailTex.height)
+        enc.endEncoding()
+    }
+
+    private func dispatch(_ enc: MTLComputeCommandEncoder, _ pso: MTLComputePipelineState, width: Int, height: Int) {
+        let w = pso.threadExecutionWidth
+        let h = max(1, pso.maxTotalThreadsPerThreadgroup / w)
+        let groups = MTLSize(width: (width + w - 1) / w, height: (height + h - 1) / h, depth: 1)
+        enc.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+    }
+
+    // MARK: - Overlay (named islands, share placeholders)
+
+    private func rebuildOverlay(time: Double) {
+        let labels = namedIslands ? islandLabels() : []
+        guard !labels.isEmpty || drawPlaceholders else {
+            overlayTex = nil
+            return
+        }
+        let w = Int(pixelSize.width), h = Int(pixelSize.height)
+        guard let cg = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return }
+        // Flip to y-down to match screen-local pixels.
+        cg.translateBy(x: 0, y: CGFloat(h))
+        cg.scaleBy(x: 1, y: -1)
+
+        if drawPlaceholders {
+            cg.setFillColor(CGColor(gray: 1, alpha: 0.4))
+            for r in rects {
+                let path = CGPath(roundedRect: r.image, cornerWidth: 8 * screen.scale, cornerHeight: 8 * screen.scale, transform: nil)
+                cg.addPath(path)
+                cg.fillPath()
+            }
+        }
+        if !labels.isEmpty {
+            let font = NSFontManager.shared.convert(.systemFont(ofSize: 13 * screen.scale), toHaveTrait: .italicFontMask)
+            let ink = NSColor(srgbRed: palette.shadow.r, green: palette.shadow.g, blue: palette.shadow.b, alpha: 0.8)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+            for (text, point) in labels {
+                let attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: ink, .kern: 0.6 * screen.scale])
+                attr.draw(at: point)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        guard let image = cg.makeImage(), let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+        d.usage = .shaderRead
+        guard let tex = ctx.device.makeTexture(descriptor: d) else { return }
+        // CGImage rows are stored top-first after the flip above.
+        tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: bytes, bytesPerRow: image.bytesPerRow)
+        overlayTex = tex
+    }
+
+    /// FR-19: islands holding exactly one folder get its name in the water beside them.
+    private func islandLabels() -> [(String, CGPoint)] {
+        guard theme.generator == .shore, !rects.isEmpty, rects.count <= 512 else { return [] }
+        let bounds = rects.map(\.bounds)
+        let groups = islandGroups(rects: bounds, joinDistance: 2 * params.distance * Double(screen.scale))
+        let shapes = bounds.map { TerrainShape(rect: $0) }
+        let font = NSFontManager.shared.convert(.systemFont(ofSize: 13 * screen.scale), toHaveTrait: .italicFontMask)
+        var result: [(String, CGPoint)] = []
+        for group in groups {
+            let groupItems = group.compactMap { items[rects[$0].itemID] }
+            guard let name = islandName(items: groupItems) else { continue }
+            let box = group.map { bounds[$0] }.reduce(CGRect.null) { $0.union($1) }
+            let size = (name as NSString).size(withAttributes: [.font: font])
+            let gap = (params.distance + 30) * Double(screen.scale)
+            let candidates = [
+                CGPoint(x: box.midX - size.width / 2, y: box.maxY + gap),
+                CGPoint(x: box.maxX + gap, y: box.midY - size.height / 2),
+                CGPoint(x: box.minX - gap - size.width, y: box.midY - size.height / 2),
+                CGPoint(x: box.midX - size.width / 2, y: box.minY - gap - size.height),
+            ]
+            let canvas = CGRect(origin: .zero, size: pixelSize).insetBy(dx: 8, dy: 8)
+            for c in candidates {
+                let r = CGRect(origin: c, size: size)
+                guard canvas.contains(r) else { continue }
+                let corners = [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.maxX, y: r.maxY)]
+                let clear = corners.allSatisfy { fieldValue(at: $0, shapes: shapes, params: params) - params.windingAmplitude > 16 }
+                if clear {
+                    result.append((name, c))
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    // MARK: - Visitors
+
+    private var visitorKind: VisitorKind? {
+        guard visitorsAllowed, settings.visitors else { return nil }
+        return theme.visitor
+    }
+
+    private func settledShapes() -> [TerrainShape] {
+        animator.settledRects.map { TerrainShape(rect: $0) }
+    }
+
+    private func fieldSampler() -> FieldSampler {
+        let shapes = settledShapes()
+        let params = params
+        return { fieldValue(at: $0, shapes: shapes, params: params) - params.windingAmplitude }
+    }
+
+    func respawnVisitors() {
+        guard let kind = visitorKind else {
+            visitors = []
+            return
+        }
+        visitors = spawnVisitors(
+            kind: kind, count: 2, bounds: CGRect(origin: .zero, size: pixelSize),
+            rects: rects.map(\.bounds), scale: Double(screen.scale),
+            field: fieldSampler(), seed: UInt64(params.seed)
+        )
+        visitorFade = 0
+    }
+
+    private func validateVisitors() {
+        guard visitorKind != nil else {
+            visitors = []
+            return
+        }
+        let field = fieldSampler()
+        let bounds = rects.map(\.bounds)
+        let ok = !visitors.isEmpty && visitors.allSatisfy {
+            field($0.position) > VisitorRules.openWater
+                && distanceToRects($0.position, rects: bounds, scale: Double(screen.scale)) > VisitorRules.iconClearance
+        }
+        if !ok { respawnVisitors() }
+    }
+
+    private var guestUntil: Double = 0
+
+    /// A visitor drops in for a while, arriving with a splash. False when the
+    /// scene shows no visitors or has no open space to put one.
+    func welcomeGuest(_ kind: VisitorKind, now: Double, stay: Double) -> Bool {
+        guard visitorsAllowed, settings.visitors else { return false }
+        visitors.removeAll { $0.isGuest }
+        guard var guest = spawnVisitors(
+            kind: kind, count: 1, bounds: CGRect(origin: .zero, size: pixelSize),
+            rects: rects.map(\.bounds), scale: Double(screen.scale),
+            field: fieldSampler(), seed: UInt64.random(in: 0...UInt64.max)
+        ).first else { return false }
+        guest.isGuest = true
+        visitors.append(guest)
+        guestUntil = now + stay
+        visitorFade = max(visitorFade, 0.5)
+        addRipple(at: guest.position, now: now, splash: true)
+        return true
+    }
+
+    func setVisitorsAllowed(_ allowed: Bool) {
+        guard allowed != visitorsAllowed else { return }
+        visitorsAllowed = allowed
+        if allowed { respawnVisitors() } else { visitors = [] }
+    }
+
+    func syncVisitorSetting() {
+        if visitorKind == nil { visitors = [] } else if visitors.isEmpty { respawnVisitors() }
+    }
+
+    func stepVisitors(dt: Double) {
+        guard !visitors.isEmpty, dt > 0 else { return }
+        visitorFade = min(1, visitorFade + dt / 0.8)
+        if CACurrentMediaTime() > guestUntil { visitors.removeAll { $0.isGuest } }
+        guard !visitors.isEmpty else { return }
+        let field = fieldSampler()
+        let bounds = CGRect(origin: .zero, size: pixelSize)
+        let rectBounds = rects.map(\.bounds)
+        let scale = Double(screen.scale)
+        // Visitors turn away from a cursor that comes close. A cat does the
+        // opposite: it stalks the cursor from further off and sits once it
+        // has caught up.
+        var resting = Set<Int>()
+        if let cursor {
+            for i in visitors.indices {
+                let chases = visitors[i].kind == .cat
+                let reach = (chases ? 260 : 90) * scale
+                let dx = Double(visitors[i].position.x - cursor.x), dy = Double(visitors[i].position.y - cursor.y)
+                let d = hypot(dx, dy)
+                guard d < reach, d > 0 else { continue }
+                if chases, d < 30 * scale { resting.insert(i) }
+                let goal = chases ? atan2(-dy, -dx) : atan2(dy, dx)
+                var delta = (goal - visitors[i].heading).truncatingRemainder(dividingBy: 2 * .pi)
+                if delta > .pi { delta -= 2 * .pi }
+                if delta < -.pi { delta += 2 * .pi }
+                let pull = chases ? 4 * dt : 6 * dt * (1 - d / reach)
+                visitors[i].heading += delta * min(1, pull)
+            }
+        }
+        for i in visitors.indices {
+            if resting.contains(i) {
+                visitors[i].phase += dt
+            } else if i == 0, let steer = steering {
+                visitors[i] = steerVisitor(visitors[i], steer: steer, dt: dt, bounds: bounds, rects: rectBounds, field: field)
+            } else {
+                visitors[i] = stepVisitor(visitors[i], dt: dt, bounds: bounds, rects: rectBounds, scale: scale, field: field, rng: &visitorRng)
+            }
+        }
+    }
+
+    /// Play mode: arrow keys steer; land is solid.
+    private func steerVisitor(_ v: Visitor, steer: SIMD2<Double>, dt: Double, bounds: CGRect, rects: [CGRect], field: FieldSampler) -> Visitor {
+        var v = v
+        v.phase += dt
+        guard steer != .zero else { return v }
+        v.heading = atan2(steer.y, steer.x)
+        let step = v.speed * 3 * Double(screen.scale) * dt
+        let next = CGPoint(x: v.position.x + cos(v.heading) * step, y: v.position.y + sin(v.heading) * step)
+        if bounds.contains(next), field(next) > 0,
+           distanceToRects(next, rects: rects, scale: Double(screen.scale)) > VisitorRules.iconClearance {
+            v.position = next
+        }
+        return v
+    }
+
+    /// Pixel-art cell in pixels, or 0 when drawing smooth.
+    var pixelCellPixels: Float { Float(settings.pixelCell * Double(screen.scale)) }
+
+    private func encodeVisitors(_ enc: MTLRenderCommandEncoder, time: Double) {
+        guard !visitors.isEmpty || !decorations.isEmpty else { return }
+        let cell = Double(pixelCellPixels)
+        let pixel = cell >= 1.5
+        var gpu = visitors.map { v -> VisitorGPU in
+            var center = v.position
+            var heading = v.heading
+            if pixel {
+                // Snap to the pixel grid and to eight headings, like a sprite.
+                center = CGPoint(x: (Double(center.x) / cell).rounded() * cell, y: (Double(center.y) / cell).rounded() * cell)
+                heading = (heading / (.pi / 4)).rounded() * (.pi / 4)
+            }
+            return VisitorGPU(center: SIMD2(Float(center.x), Float(center.y)), heading: Float(heading),
+                              phase: Float(pixel ? (v.phase * 8).rounded(.down) / 8 : v.phase),
+                              size: v.kind.spriteSize * (pixel ? 1.4 : 1), kind: v.kind.gpuIndex,
+                              scale: Float(screen.scale), alpha: Float(pixel ? (visitorFade >= 0.5 ? 1 : 0) : visitorFade))
+        }
+        // Scenery first, so visitors pass over it.
+        let scenery = decorations.map { d -> VisitorGPU in
+            var center = d.position
+            if pixel {
+                center = CGPoint(x: (Double(center.x) / cell).rounded() * cell, y: (Double(center.y) / cell).rounded() * cell)
+            }
+            return VisitorGPU(center: SIMD2(Float(center.x), Float(center.y)),
+                              heading: Float(d.kind.rotates ? d.rotation : 0),
+                              // The phase seeds each piece's shape and colour; only palms and reeds sway over time.
+                              phase: Float(d.kind == .palm || d.kind == .reed
+                                  ? (pixel ? ((time + d.phase) * 4).rounded(.down) / 4 : time + d.phase)
+                                  : d.phase),
+                              size: Float(d.kind.size * d.scale * 1.5 * (pixel ? 1.4 : 1)), kind: d.kind.gpuIndex,
+                              scale: Float(screen.scale), alpha: 1)
+        }
+        gpu = scenery + gpu
+        var vu = VisitorUniforms(viewport: SIMD2(Float(pixelSize.width), Float(pixelSize.height)), cellPx: pixelCellPixels,
+                                 nightness: Float(lighting.nightness))
+        enc.setRenderPipelineState(ctx.visitors)
+        enc.setVertexBytes(&gpu, length: MemoryLayout<VisitorGPU>.stride * gpu.count, index: 0)
+        enc.setVertexBytes(&vu, length: MemoryLayout<VisitorUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&vu, length: MemoryLayout<VisitorUniforms>.stride, index: 1)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: gpu.count)
+    }
+
+    // MARK: - Offscreen
+
+    /// Renders one settled frame to a CGImage (thumbnails, share, mirroring).
+    func renderImage(time: Double, animateWater: Bool = false) -> CGImage? {
+        let w = Int(pixelSize.width), h = Int(pixelSize.height)
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        d.storageMode = .shared
+        guard let tex = ctx.device.makeTexture(descriptor: d), let cb = ctx.queue.makeCommandBuffer() else { return nil }
+        encode(into: tex, commandBuffer: cb, time: time, animateWater: animateWater)
+        cb.commit()
+        cb.waitUntilCompleted()
+        return Self.image(from: tex)
+    }
+
+    static func image(from tex: MTLTexture) -> CGImage? {
+        let w = tex.width, h = tex.height
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        tex.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(
+            width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
+    }
+}

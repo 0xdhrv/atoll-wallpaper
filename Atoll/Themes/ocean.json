@@ -1,0 +1,19 @@
+{
+  "id": "ocean",
+  "name": "Ocean",
+  "generator": "shore",
+  "priority": "P1",
+  "visitor": "sailboat",
+  "palette": {
+    "plate": "#6E6458",
+    "edge": "#8A7F70",
+    "line": "#E6EEF2",
+    "near": "#2C6FA8",
+    "far": "#123E7A",
+    "accent": "#CFE3F5",
+    "shadow": "#0A2448"
+  },
+  "decorations": [
+    "rock"
+  ]
+}

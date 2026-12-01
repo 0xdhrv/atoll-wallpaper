@@ -1,0 +1,4 @@
+# Local secrets for `astro dev` / `wrangler dev`. Copy to .dev.vars (gitignored).
+# In production set them with: pnpm exec wrangler secret put <NAME>
+# Declare each one in the env schema in astro.config.mjs so it's typed and validated.
+# API_TOKEN=replace-me

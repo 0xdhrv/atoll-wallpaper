@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400" shape-rendering="crispEdges">
+  <!-- Atoll.dmg window background (600×400 pt). scripts/make-dmg.sh centres
+       the app icon at (150, 180) and Applications at (450, 180); the arrow
+       runs between them, drawn in square pixels like the app icon. Colours
+       are the icon's foam and water. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6f5f2"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="400" fill="url(#bg)"/>
+  <g fill="#17627e">
+    <g fill-opacity="0.35">
+      <rect x="256" y="177" width="6" height="6"/>
+      <rect x="270" y="177" width="6" height="6"/>
+      <rect x="284" y="177" width="6" height="6"/>
+      <rect x="298" y="177" width="6" height="6"/>
+      <rect x="312" y="177" width="6" height="6"/>
+    </g>
+    <rect x="326" y="165" width="6" height="6"/>
+    <rect x="332" y="171" width="6" height="6"/>
+    <rect x="338" y="177" width="6" height="6"/>
+    <rect x="332" y="183" width="6" height="6"/>
+    <rect x="326" y="189" width="6" height="6"/>
+  </g>
+</svg>

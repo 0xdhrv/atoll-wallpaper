@@ -1,0 +1,27 @@
+name: OSV-Scanner
+
+# Known vulnerabilities in dependencies, uploaded to Code Scanning.
+# Runs weekly so new advisories surface even when nothing changes.
+on:
+  push:
+    branches: [main]
+    paths: [web/pnpm-lock.yaml, web/osv-scanner.toml]
+  pull_request:
+    paths: [web/pnpm-lock.yaml, web/osv-scanner.toml]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@b1d267aea5211fa648d9d442fa64b90dbdcbdd36 # v2.7.0
+    with:
+      scan-args: |-
+        --lockfile=web/pnpm-lock.yaml
+        --config=web/osv-scanner.toml

@@ -1,0 +1,667 @@
+@layer ui-sdk;
+
+@import "tailwindcss";
+@import "@evilmartians/harmony/tailwind.css";
+@import "shadow-plugin/unprefixed";
+@import "gradient-border-plugin";
+@import "tw-animate-css";
+@import "./shadcn.css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* Hover styles only where a precise pointer can hover. Tailwind's default checks
+   (hover: hover) alone; touch browsers fake :hover on tap and leave it stuck. */
+@custom-variant hover {
+  @media (hover: hover) and (pointer: fine) {
+    &:hover {
+      @slot;
+    }
+  }
+}
+
+/* Inter, Cormorant Garamond, and the licensed Berkeley Mono and handwriting faces
+   load through Astro's Fonts API (astro.config.mjs), which writes each family's
+   @font-face rules and its --font-* variable. Each font ships as a core (ASCII,
+   curly quotes, dashes, the ellipsis) and an extended face with the rest of
+   Latin-1, Latin Extended-A, and the symbols the site draws, split by
+   unicode-range so a page downloads the extended file only when it renders one of
+   its characters. Ranges come from site-26's scripts/optimize-fonts.py. */
+
+/* The metric-matched fallback generated from the variable source.
+   The fixed-weight core would size it from wider letters, so it stays pinned. */
+@font-face {
+  font-family: "Cormorant Fallback";
+  src: local("Times New Roman");
+  ascent-override: 96.43%;
+  descent-override: 29.95%;
+  line-gap-override: 0%;
+  size-adjust: 95.82%;
+}
+
+@theme inline {
+  /* Reading scale and weights from the :root type tokens. */
+  --text-base: var(--type-body);
+  --text-base--line-height: var(--type-body-leading);
+  --text-sm: var(--type-small);
+  --text-sm--line-height: var(--type-small-leading);
+  --font-weight-normal: var(--weight-body);
+  --font-weight-medium: var(--weight-title);
+  --font-weight-semibold: var(--weight-emphasis);
+  --font-weight-bold: var(--weight-emphasis);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-link: var(--link);
+  --font-sans: var(--font-inter), sans-serif;
+  --font-serif: var(--font-cormorant), "Cormorant Fallback", Georgia, serif;
+  /* If a project deletes the licensed faces, these stacks fall through. */
+  --font-handwriting: var(--font-charli, cursive), cursive;
+  --font-mono: var(--font-berkeley-mono, ui-monospace), ui-monospace, monospace;
+  --font-heading: var(--font-inter), sans-serif;
+  /* Display face. Pixel glyphs sit on a grid, so it never takes negative tracking. */
+  --font-pixel: var(--font-geist-pixel), ui-monospace, monospace;
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) - 0.5rem);
+  --radius-md: calc(var(--radius) - 0.25rem);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 0.25rem);
+}
+
+:root {
+  /* The extended face lists only characters the core lacks, so it goes first. */
+  --font-inter: var(--font-inter-ext), var(--font-inter-core);
+  /* Type: 16/24 reading text, 14/20 secondary text and controls, 13 for dense
+     menus and chart labels. Every surface sizes text from these. */
+  --type-body: 1rem;
+  --type-body-leading: 1.5;
+  --type-small: 0.875rem;
+  --type-small-leading: 1.4286;
+  --type-caption: 0.8125rem;
+  /* Inter weights after un.ms: 400 body, 450 secondary, 500 titles, 550 emphasis. */
+  --weight-body: 400;
+  --weight-secondary: 450;
+  --weight-title: 500;
+  --weight-emphasis: 550;
+  /* Cormorant's Regular is a hairline at text sizes, so quotes set at Medium. */
+  --weight-serif: 500;
+  /* Titles tighten slightly, after un.ms; body keeps the font's own spacing. */
+  --tracking-title: -0.02em;
+  --expo-out: cubic-bezier(0.22, 1, 0.36, 1);
+  /* Motion: micro feedback, controls, then panels and surfaces. */
+  --micro-duration: 200ms;
+  --control-duration: 240ms;
+  --panel-duration: 300ms;
+  --control-ease: var(--expo-out);
+  --focus-transition: outline-color var(--control-duration) var(--control-ease);
+  /* The ring arrives quickly so keyboard travel feels instant, then leaves slowly. */
+  --focus-in-duration: 100ms;
+  /* Two crisp pixels in the brand orange read clearly at any zoom; the offset leaves a gap. */
+  --focus-width: 2px;
+  --focus-offset: 4px;
+  /* Every page header sits at the same height so navigation never shifts it. */
+  --site-top-offset: clamp(16px, 8svh, 96px);
+  --background: var(--color-white);
+  --foreground: var(--color-neutral-800);
+  --link: var(--color-neutral-950);
+  --card: var(--color-white);
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --primary: var(--color-orange-700);
+  --primary-foreground: var(--color-neutral-50);
+  --secondary: var(--color-neutral-100);
+  --secondary-foreground: var(--foreground);
+  --muted: var(--color-neutral-100);
+  --muted-foreground: var(--color-neutral-700);
+  --accent: var(--muted);
+  --accent-foreground: var(--foreground);
+  --destructive: var(--color-red-700);
+  --border: var(--color-neutral-200);
+  --input: var(--border);
+  --ring: #ff6900;
+  --radius: 0.75rem;
+}
+
+.dark {
+  --background: oklch(0.145 0 0);
+  --foreground: var(--color-neutral-300);
+  --link: var(--color-neutral-50);
+  --card: var(--color-neutral-900);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --primary: var(--color-orange-400);
+  --primary-foreground: var(--color-neutral-950);
+  --secondary: var(--color-neutral-900);
+  --muted: var(--color-neutral-900);
+  /* neutral-500 measured 4.18:1 here and 3.78:1 on cards; this clears 4.5:1 on both. */
+  --muted-foreground: oklch(0.6 0 0);
+  --destructive: var(--color-red-400);
+  --border: var(--color-neutral-800);
+  --ring: #ff6900;
+}
+
+@layer base {
+  code,
+  kbd,
+  samp,
+  pre {
+    @apply font-mono;
+  }
+  * {
+    @apply border-border outline-ring/50;
+    /* Underlines take their weight from the font, not the browser default. */
+    text-decoration-thickness: from-font;
+  }
+
+  html {
+    @apply font-sans;
+    /* Short and long pages reserve the same gutter, so the column never jumps. */
+    scrollbar-gutter: stable;
+    font-synthesis: none;
+    /* No grey flash over tapped controls: each one has its own :active state. */
+    -webkit-tap-highlight-color: transparent;
+    /* No font inflation when a phone turns to landscape. */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  /* Controls fire on tap without waiting to rule out a double-tap zoom. */
+  :where(button, a, input, select, textarea, summary, [role="button"], [role="switch"]) {
+    touch-action: manipulation;
+  }
+
+  /* A long press on a control shouldn't select its label or pop the link callout.
+     Content text stays selectable. */
+  :where(button, [role="button"], [role="switch"]) {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  body {
+    @apply bg-background text-base text-foreground;
+    font-weight: var(--weight-body);
+    font-optical-sizing: auto;
+    font-kerning: normal;
+    font-feature-settings:
+      "liga" 1,
+      "calt" 1;
+    line-height: var(--type-body-leading);
+    letter-spacing: normal;
+    /* One underline offset site-wide; it inherits, so links need no override. */
+    text-underline-offset: 0.2em;
+  }
+
+  :where(h1, h2, h3, h4, h5, h6) {
+    text-wrap: balance;
+  }
+
+  a {
+    border-radius: var(--radius-sm);
+  }
+
+  :where(a, button, input, select, textarea, summary, [tabindex]) {
+    outline: var(--focus-width) solid transparent;
+    outline-offset: var(--focus-offset);
+    transition: var(--focus-transition);
+  }
+
+  :focus-visible {
+    outline-color: var(--ring);
+    --focus-transition: outline-color var(--focus-in-duration) var(--control-ease);
+  }
+
+  /* Navigation and the skip link focus the page landmark to resume reading. */
+  #main-content:focus {
+    outline: none;
+  }
+}
+
+/* Pointer input hides focus rings everywhere, including component rules that set
+   their own outline; any key press restores them. Text fields keep theirs so the
+   caret's home stays obvious. Unlayered and important so it beats every layer. */
+[data-input="pointer"]
+  :focus-visible:not(
+    textarea,
+    select,
+    [contenteditable]:not([contenteditable="false"]),
+    input:not(
+      [type="button"],
+      [type="checkbox"],
+      [type="radio"],
+      [type="range"],
+      [type="reset"],
+      [type="submit"],
+      [type="color"]
+    )
+  ) {
+  outline-color: transparent !important;
+}
+
+/* An outline composes with elevation and survives forced-color modes. */
+@utility focus-ring {
+  outline: var(--focus-width) solid transparent;
+  outline-offset: var(--focus-offset);
+  transition: var(--focus-transition);
+
+  &:focus-visible {
+    outline-color: var(--ring);
+  }
+}
+
+@utility ui-control {
+  min-height: 48px;
+  min-width: 48px;
+  border-radius: var(--radius-md);
+  font-size: var(--type-small);
+  font-weight: var(--weight-secondary);
+  line-height: var(--type-small-leading);
+  outline: var(--focus-width) solid transparent;
+  outline-offset: var(--focus-offset);
+  transition:
+    color var(--control-duration) var(--control-ease),
+    background-color var(--control-duration) var(--control-ease),
+    border-color var(--control-duration) var(--control-ease),
+    box-shadow var(--control-duration) var(--control-ease),
+    outline-color var(--control-duration) var(--control-ease),
+    opacity var(--control-duration) var(--control-ease),
+    transform var(--control-duration) var(--control-ease);
+
+  &:focus-visible {
+    outline-color: var(--ring);
+  }
+
+  /* iOS zooms into text fields set below 16px. */
+  @media (pointer: coarse) {
+    &:is(input, textarea) {
+      font-size: var(--type-body);
+    }
+  }
+}
+
+@utility ui-popup {
+  @apply smooth-shadow-ring-md;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border-radius: var(--radius-lg);
+  font-size: var(--type-small);
+  font-weight: var(--weight-secondary);
+  line-height: var(--type-small-leading);
+  transform-origin: var(--transform-origin);
+  transition:
+    opacity var(--control-duration) var(--control-ease),
+    translate var(--control-duration) var(--control-ease),
+    scale var(--control-duration) var(--control-ease);
+
+  &[data-starting-style],
+  &[data-ending-style] {
+    opacity: 0;
+    translate: 0 -4px;
+    scale: 0.98;
+  }
+}
+
+@utility ui-positioner {
+  isolation: isolate;
+  z-index: 110;
+  outline: none;
+}
+
+@utility ui-menu-item {
+  display: flex;
+  min-height: 48px;
+  min-width: 48px;
+  align-items: center;
+  gap: 1rem;
+  border-radius: var(--radius-md);
+  padding: 0.5rem 1rem;
+  font-size: var(--type-small);
+  font-weight: var(--weight-secondary);
+  line-height: var(--type-small-leading);
+  transition:
+    color var(--control-duration) var(--control-ease),
+    background-color var(--control-duration) var(--control-ease);
+
+  &[data-highlighted],
+  &:focus-visible {
+    background: var(--accent);
+    color: var(--accent-foreground);
+  }
+}
+
+/* Context menus are compact, pointer-first lists; touch keeps 48px rows. */
+[data-slot="context-menu-content"] {
+  min-width: 176px;
+  padding: 8px;
+}
+
+[data-slot="context-menu-item"] {
+  gap: 8px;
+  font-size: var(--type-caption);
+  line-height: 20px;
+  padding-inline: 8px;
+  border-radius: 8px;
+
+  & > svg {
+    color: var(--muted-foreground);
+    transition: color var(--control-duration) var(--control-ease);
+  }
+
+  &[data-highlighted] > svg {
+    color: currentColor;
+  }
+
+  &[data-variant="destructive"],
+  &[data-variant="destructive"] > svg {
+    color: var(--destructive);
+  }
+
+  @media (pointer: fine) {
+    min-height: 32px;
+    padding-block: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    & > svg {
+      transition: none;
+    }
+  }
+}
+
+[data-slot="context-menu-shortcut"] {
+  margin-left: auto;
+  padding-left: 16px;
+  font: inherit;
+  color: var(--muted-foreground);
+}
+
+[data-slot="context-menu-separator"] {
+  margin: 4px 8px;
+}
+
+@utility ui-disclosure-panel {
+  height: var(--collapsible-panel-height);
+  overflow: clip;
+  transition:
+    height var(--panel-duration) var(--control-ease),
+    opacity var(--panel-duration) var(--control-ease);
+
+  &[data-starting-style],
+  &[data-ending-style] {
+    height: 0;
+    opacity: 0;
+  }
+}
+
+@utility ui-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: color-mix(in oklch, var(--color-black) 25%, transparent);
+  backdrop-filter: blur(4px);
+  transition: opacity var(--control-duration) var(--control-ease);
+
+  &[data-starting-style],
+  &[data-ending-style] {
+    opacity: 0;
+  }
+}
+
+@utility ui-dialog {
+  @apply ui-popup;
+  position: fixed;
+  z-index: 101;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(28rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1.5rem;
+  font-size: var(--type-small);
+  outline: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --focus-transition: outline-color 0s;
+    --focus-in-duration: 0ms;
+    --micro-duration: 0ms;
+    --control-duration: 0ms;
+    --panel-duration: 0ms;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --ring: Highlight;
+  }
+
+  /* Box shadows disappear in forced colors; keep floating surfaces defined. */
+  :is([data-slot="dialog-popup"], [data-slot$="menu-content"], [data-slot="select-content"]) {
+    outline: 1px solid CanvasText;
+  }
+}
+
+@layer utilities {
+  .full-bleed-wrapper {
+    --page-column: 80rem;
+    --viewport-padding: 1.5rem;
+    display: grid;
+    grid-template-columns: 1fr min(var(--page-column, 34.375rem), 100%) 1fr;
+    /* Landscape phones put the notch on a side: pad past it. */
+    --pad-left: max(var(--viewport-padding), env(safe-area-inset-left, 0px));
+    --pad-right: max(var(--viewport-padding), env(safe-area-inset-right, 0px));
+    padding-left: var(--pad-left);
+    padding-right: var(--pad-right);
+  }
+
+  @media (min-width: 40rem) {
+    .full-bleed-wrapper {
+      --viewport-padding: 2rem;
+    }
+  }
+
+  .full-bleed-wrapper > * {
+    grid-column: 2;
+  }
+
+  .full-bleed {
+    width: 100%;
+    grid-column: 1 / -1;
+    margin-left: calc(var(--pad-left) * -1);
+    margin-right: calc(var(--pad-right) * -1);
+  }
+}
+
+/* Skip link: hidden until keyboard focus lands on it. */
+@layer components {
+  .skip-link {
+    @apply rounded-md smooth-shadow-ring-sm;
+    position: fixed;
+    top: 1rem;
+    left: 1rem;
+    z-index: 100;
+    display: inline-flex;
+    min-height: 48px;
+    align-items: center;
+    gap: 8px;
+    padding: 0.5rem 1rem 0.5rem 0.75rem;
+    background: var(--background);
+    color: var(--foreground);
+    font-size: var(--type-small);
+    font-weight: var(--weight-secondary);
+    line-height: var(--type-small-leading);
+    opacity: 0;
+    pointer-events: none;
+    translate: 0 calc(-100% - 2rem);
+    scale: 0.96;
+    transform-origin: top left;
+    transition:
+      translate var(--panel-duration) var(--control-ease),
+      scale var(--panel-duration) var(--control-ease),
+      opacity var(--micro-duration) var(--control-ease),
+      box-shadow var(--micro-duration) var(--control-ease),
+      var(--focus-transition);
+  }
+
+  .skip-link > svg {
+    color: var(--muted-foreground);
+    transition: translate var(--panel-duration) var(--control-ease);
+  }
+
+  /* The orange ring replaces the resting shadow outline instead of stacking on it. */
+  .skip-link:focus-visible {
+    box-shadow: none !important;
+    opacity: 1;
+    pointer-events: auto;
+    translate: 0 0;
+    scale: 1;
+    outline: var(--focus-width) solid var(--ring);
+    outline-offset: var(--focus-offset);
+  }
+
+  /* The arrow settles downward once the link has landed, pointing at the content. */
+  .skip-link:focus-visible > svg {
+    animation: skip-arrow 480ms var(--expo-out) 120ms both;
+  }
+
+  @keyframes skip-arrow {
+    0% {
+      translate: 0 -4px;
+      opacity: 0;
+    }
+    100% {
+      translate: 0 0;
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .skip-link,
+    .skip-link > svg {
+      transition: none;
+      animation: none !important;
+    }
+  }
+}
+
+/* Selection takes a soft tint of the brand orange. */
+::selection {
+  background: color-mix(in oklch, var(--color-orange-400) 30%, var(--background));
+  color: var(--foreground);
+}
+
+@media (forced-colors: active) {
+  ::selection {
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+
+/* Below lg the demo desktop sticks to the top of the viewport. Keep keyboard
+   focus and in-page jumps clear of it (WCAG 2.4.11, focus not obscured). */
+@media (width < 64rem) {
+  :root:has(#atoll-stage) {
+    scroll-padding-top: calc(46svh + 3.75rem);
+  }
+}
+
+@layer components {
+  /* Progressive blur: five backdrop blurs doubling in strength, each masked to a
+     band that slides toward the strong edge. Gradients run weak → strong. */
+  .progressive-blur {
+    --to: to bottom;
+    position: absolute;
+    pointer-events: none;
+
+    &[data-strong="top"] {
+      --to: to top;
+    }
+
+    & > div {
+      position: absolute;
+      inset: 0;
+    }
+    & > div:nth-child(1) {
+      backdrop-filter: blur(1px);
+      mask-image: linear-gradient(var(--to), transparent 0%, #000 20%, #000 40%, transparent 60%);
+    }
+    & > div:nth-child(2) {
+      backdrop-filter: blur(2px);
+      mask-image: linear-gradient(var(--to), transparent 20%, #000 40%, #000 60%, transparent 80%);
+    }
+    & > div:nth-child(3) {
+      backdrop-filter: blur(4px);
+      mask-image: linear-gradient(var(--to), transparent 40%, #000 60%, #000 80%, transparent 100%);
+    }
+    & > div:nth-child(4) {
+      backdrop-filter: blur(8px);
+      mask-image: linear-gradient(var(--to), transparent 60%, #000 80%);
+    }
+    & > div:nth-child(5) {
+      backdrop-filter: blur(16px);
+      mask-image: linear-gradient(var(--to), transparent 80%, #000 100%);
+    }
+
+    /* A tint toward the page colour, so the strong edge reads as the page. */
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        var(--to),
+        transparent,
+        color-mix(in oklch, var(--background) 70%, transparent)
+      );
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      & > div {
+        display: none;
+      }
+      &::after {
+        background: linear-gradient(var(--to), transparent, var(--background));
+      }
+    }
+  }
+
+  /* The demo desktop: a card pinned under the status bar on phones, and pinned
+     beside the controls from lg. */
+  .atoll-screen {
+    /* Read by the menu bar inside, so its text clears the corners. */
+    --stage-radius: 28px;
+    border-radius: var(--stage-radius);
+
+    @supports (corner-shape: squircle) {
+      /* A squircle reads smaller than a circle of the same radius. */
+      --stage-radius: 40px;
+      corner-shape: squircle;
+    }
+  }
+
+  @media (width >= 64rem) {
+    .atoll-screen {
+      --stage-radius: 16px;
+
+      @supports (corner-shape: squircle) {
+        --stage-radius: 24px;
+      }
+    }
+  }
+}

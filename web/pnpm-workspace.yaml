@@ -1,0 +1,19 @@
+allowBuilds:
+  esbuild: true
+  lefthook: true
+  workerd: true
+catalog:
+  # Referenced by the vite@* override below, which fallow does not count as a consumer.
+  # fallow-ignore-next-line unused-catalog-entry
+  vite: npm:@voidzero-dev/vite-plus-core@1.4.0
+  vite-plus: 1.4.0
+minimumReleaseAgeExclude:
+  - miniflare@5.20261023.3-beta
+  - wrangler@4.156.0
+overrides:
+  vite@*: "catalog:"
+peerDependencyRules:
+  allowAny:
+    - vite
+  allowedVersions:
+    vite: "*"

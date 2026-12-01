@@ -1,0 +1,19 @@
+{
+  "id": "lavender",
+  "name": "Lavender",
+  "generator": "canopy",
+  "priority": "P1",
+  "visitor": "butterflies",
+  "decorations": [
+    "flower"
+  ],
+  "palette": {
+    "plate": "#66658F",
+    "edge": "#8C8BB0",
+    "line": "#DAD8EE",
+    "near": "#8E7BC0",
+    "far": "#6E5BA6",
+    "accent": "#B6A5E0",
+    "shadow": "#2F2550"
+  }
+}

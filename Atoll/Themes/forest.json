@@ -1,0 +1,15 @@
+{
+  "id": "forest",
+  "name": "Forest",
+  "generator": "clearing",
+  "priority": "P2",
+  "palette": {
+    "plate": "#4E7B36",
+    "edge": "#5E8A42",
+    "line": "#1D3316",
+    "near": "#2F5A27",
+    "far": "#1F4420",
+    "accent": "#4A7A38",
+    "shadow": "#0F2210"
+  }
+}
