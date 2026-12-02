@@ -148,6 +148,13 @@ After publishing the GitHub release, `scripts/update-cask.sh path/to/homebrew-ta
 with the new version and checksum. It refuses to write a cask whose published download doesn't
 match `dist/Atoll.dmg`.
 
+## Credits
+
+Inspired by [Deskland](https://deskland.app), seen in
+[this post by @u7madx](https://x.com/u7madx/status/2127372093205668333).
+
+Made by [Dhruv](https://dhrv.pw) ([@0xdhrv](https://x.com/0xdhrv)).
+
 ## Contributing
 
 Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Report security
