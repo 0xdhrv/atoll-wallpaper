@@ -4,6 +4,8 @@ A live wallpaper for macOS that draws its terrain from where your desktop icons 
 
 Menu bar app for Macs with Apple silicon, macOS 14 Sonoma and later. Swift 6, SwiftUI, AppKit and Metal. No account, no telemetry, no network calls.
 
+Try it in the browser at [atoll.dhrv.pw](https://atoll.dhrv.pw).
+
 ## Install
 
 With [Homebrew](https://brew.sh):
