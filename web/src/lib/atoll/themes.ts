@@ -14,7 +14,8 @@ export type VisitorKind =
   | "butterflies"
   | "leaves"
   | "tumbleweed"
-  | "turtle";
+  | "turtle"
+  | "cat";
 export type DecorationKind =
   | "rock"
   | "lilyPad"
@@ -23,7 +24,9 @@ export type DecorationKind =
   | "flower"
   | "cactus"
   | "palm"
-  | "reed";
+  | "reed"
+  | "yarn"
+  | "pawPrints";
 
 export interface PaletteHex {
   plate: string;
@@ -117,6 +120,32 @@ const ALL: ThemeDefinition[] = [
       far: "#2F5530",
       accent: "#5E8A4A",
       shadow: "#16261A",
+    },
+  }),
+  define({
+    id: "cat-nap",
+    name: "Cat Nap",
+    generator: "canopy",
+    priority: "P1",
+    visitor: "cat",
+    decorations: ["yarn", "pawPrints", "flower"],
+    palette: {
+      plate: "#7A5876",
+      edge: "#9E7C99",
+      line: "#EFE2EA",
+      near: "#A3C26E",
+      far: "#8CAE5B",
+      accent: "#EBD57E",
+      shadow: "#3F4D25",
+    },
+    dusk: {
+      plate: "#5A4060",
+      edge: "#75597A",
+      line: "#C4B2C6",
+      near: "#4F6B3E",
+      far: "#3E5A33",
+      accent: "#8A8A55",
+      shadow: "#1A2416",
     },
   }),
   define({
@@ -379,4 +408,5 @@ export const VISITOR_LABEL: Record<VisitorKind, string> = {
   leaves: "falling leaves",
   tumbleweed: "a tumbleweed",
   turtle: "a sea turtle",
+  cat: "a cat",
 };

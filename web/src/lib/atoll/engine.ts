@@ -480,21 +480,29 @@ export class AtollEngine {
     const field = this.fieldSampler();
     const bounds = { w: this.width, h: this.height };
     const rects = this.rects.map((r) => r.rect);
+    // Visitors turn away from a cursor that comes close. A cat does the
+    // opposite: it stalks the cursor from further off and sits once it has
+    // caught up.
+    const resting = new Set<number>();
     if (this.cursor) {
-      const reach = 90;
-      for (const v of this.visitors) {
-        const dx = v.x - this.cursor.x;
-        const dy = v.y - this.cursor.y;
+      this.visitors.forEach((v, i) => {
+        const chases = v.kind === "cat";
+        const reach = chases ? 260 : 90;
+        const dx = v.x - this.cursor!.x;
+        const dy = v.y - this.cursor!.y;
         const d = Math.hypot(dx, dy);
-        if (d < reach && d > 0) {
-          let delta = (Math.atan2(dy, dx) - v.heading) % (2 * Math.PI);
-          if (delta > Math.PI) delta -= 2 * Math.PI;
-          if (delta < -Math.PI) delta += 2 * Math.PI;
-          v.heading += delta * Math.min(1, 6 * dt * (1 - d / reach));
-        }
-      }
+        if (d >= reach || d <= 0) return;
+        if (chases && d < 30) resting.add(i);
+        const goal = chases ? Math.atan2(-dy, -dx) : Math.atan2(dy, dx);
+        let delta = (goal - v.heading) % (2 * Math.PI);
+        if (delta > Math.PI) delta -= 2 * Math.PI;
+        if (delta < -Math.PI) delta += 2 * Math.PI;
+        const pull = chases ? 4 * dt : 6 * dt * (1 - d / reach);
+        v.heading += delta * Math.min(1, pull);
+      });
     }
     this.visitors = this.visitors.map((v, i) => {
+      if (resting.has(i)) return { ...v, phase: v.phase + dt };
       const steer = i === 0 ? this.steerFor(v) : null;
       if (steer) return steerVisitor(v, steer, dt, bounds, rects, field);
       // Reduced motion: only the visitor someone is steering moves.

@@ -514,6 +514,40 @@ void main() {
     c = over(c, skin, length(p - vec2(8.0, 0.0)) - 2.4, pixel);
     c = over(c, vec3(0.28, 0.42, 0.24), sdEllipse(p, vec2(7.0, 5.8)), pixel);
     c = over(c, vec3(0.36, 0.52, 0.3), sdEllipse(p, vec2(4.0, 3.2)), pixel);
+  } else if (uKind == 12) { // cat, from above: tabby padding along, tail swishing
+    p /= 1.3;
+    float tailW = pixel ? 1.7 : 1.3;
+    float eyeY = pixel ? 2.0 : 1.3;
+    float eyeR = pixel ? 0.9 : 0.7;
+    vec3 fur = vec3(0.91, 0.58, 0.29);
+    vec3 stripe = vec3(0.74, 0.40, 0.17);
+    vec3 paw = vec3(0.98, 0.94, 0.88);
+    float gait = pixel ? sign(sin(ph * 8.0)) : sin(ph * 8.0);
+    float swish = sin(ph * 2.2) * 3.5;
+    c = over(c, vec3(0.0), sdEllipse(p - vec2(-0.5, 1.8), vec2(9.0, 5.0)), pixel);
+    c.a *= 0.22;
+    vec2 t0 = vec2(-6.5, 0.0), t1 = vec2(-12.0, swish * 0.5), t2 = vec2(-16.0, swish * 1.4);
+    float tail = min(sdSegment(p, t0, t1), sdSegment(p, t1, t2)) - tailW;
+    c = over(c, fur, tail, pixel);
+    c = over(c, stripe, max(tail, -(length(p - t2) - 2.2)), pixel);
+    c = over(c, paw, length(p - vec2(4.5 + gait * 1.3, 4.3)) - 1.4, pixel);
+    c = over(c, paw, length(p - vec2(-4.0 - gait * 1.3, 4.3)) - 1.4, pixel);
+    c = over(c, paw, length(p - vec2(4.5 - gait * 1.3, -4.3)) - 1.4, pixel);
+    c = over(c, paw, length(p - vec2(-4.0 + gait * 1.3, -4.3)) - 1.4, pixel);
+    float body = sdEllipse(p, vec2(7.5, 4.3));
+    c = over(c, fur, body, pixel);
+    float band = sin(p.x * 1.5 + 1.0);
+    c = over(c, stripe, max(body + 0.8, pixel ? (band > 0.45 ? -1.0 : 1.0) : (0.45 - band) * 3.0), pixel);
+    vec2 hd = vec2(8.8, sin(ph * 4.0) * 0.25);
+    c = over(c, fur, min(sdSegment(p, hd + vec2(0.6, 2.0), hd + vec2(2.6, 3.9)), sdSegment(p, hd + vec2(0.6, -2.0), hd + vec2(2.6, -3.9))) - 1.1, pixel);
+    c = over(c, fur, length(p - hd) - 3.6, pixel);
+    c = over(c, stripe, sdSegment(p, hd + vec2(-2.2, 0.0), hd + vec2(0.2, 0.0)) - 0.6, pixel);
+    // Eyes catch the light at night: brighter, so the global dimming leaves them glowing.
+    float glow = smoothstep(0.35, 0.85, uNightness);
+    vec3 eye = mix(vec3(0.2, 0.25, 0.12), vec3(0.8, 1.0, 0.45) / (1.0 - 0.4 * uNightness), glow);
+    c = over(c, eye, length(p - hd - vec2(1.8, eyeY)) - eyeR, pixel);
+    c = over(c, eye, length(p - hd - vec2(1.8, -eyeY)) - eyeR, pixel);
+    if (!pixel) c = over(c, vec3(0.93, 0.55, 0.6), length(p - hd - vec2(3.4, 0.0)) - 0.5, pixel);
   } else if (uKind == 16) { // rock
     float a = atan(p.y, p.x);
     float r = 7.0 + 1.3 * sin(a * 3.0 + ph) + 0.8 * sin(a * 5.0 + ph * 2.0);
@@ -577,6 +611,31 @@ void main() {
       c = over(c, vec3(0.35, 0.52, 0.28), sdSegment(p, base, top) - 0.6, pixel);
       c = over(c, vec3(0.45, 0.3, 0.18), sdEllipse(p - top, vec2(1.0, 2.2)), pixel);
     }
+  } else if (uKind == 24) { // ball of yarn with a loose thread
+    float pick = fract(ph * 0.29);
+    vec3 col = pick > 0.66 ? vec3(0.93, 0.45, 0.55) : (pick > 0.33 ? vec3(0.30, 0.68, 0.70) : vec3(0.95, 0.73, 0.27));
+    vec3 dark = col * 0.72;
+    float strand = sdSegment(p, vec2(3.5, 2.5), vec2(8.0, 4.0 + sin(p.x * 0.9) * 1.2)) - 0.5;
+    c = over(c, col, strand, pixel);
+    c = over(c, vec3(0.0), length(p - vec2(1.2, 1.4)) - 5.2, pixel);
+    c.a *= 0.25;
+    c = over(c, col, length(p) - 5.0, pixel);
+    float strands = min(abs(length(p - vec2(-3.0, -1.0)) - 4.2), abs(length(p - vec2(2.5, -3.0)) - 4.6)) - 0.45;
+    c = over(c, dark, max(strands, length(p) - 4.4), pixel);
+  } else if (uKind == 25) { // a trail of paw prints
+    vec3 ink = vec3(0.25, 0.17, 0.12);
+    float d = 10.0;
+    for (int i = 0; i < 4; i++) {
+      float fi = float(i);
+      vec2 o = vec2(-8.0 + fi * 5.5, (i % 2 == 0) ? 2.4 : -2.4);
+      vec2 qq = p - o;
+      d = min(d, sdEllipse(qq, vec2(1.3, 1.5)));
+      d = min(d, length(qq - vec2(1.9, 0.0)) - 0.55);
+      d = min(d, length(qq - vec2(1.6, 1.25)) - 0.5);
+      d = min(d, length(qq - vec2(1.6, -1.25)) - 0.5);
+    }
+    c = over(c, ink, d, pixel);
+    c.a *= 0.38;
   } else { // petals
     for (int i = 0; i < 5; i++) {
       float fi = float(i);

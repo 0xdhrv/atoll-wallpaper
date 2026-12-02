@@ -39,6 +39,7 @@ export const VISITOR_SPEED: Record<VisitorKind, number> = {
   leaves: 10,
   tumbleweed: 20,
   turtle: 6,
+  cat: 11,
 };
 
 /** Half extent of the sprite quad, points. */
@@ -55,6 +56,7 @@ export const VISITOR_SPRITE: Record<VisitorKind, number> = {
   leaves: 24,
   tumbleweed: 14,
   turtle: 18,
+  cat: 34,
 };
 
 /** Shader switch index; matches the Metal shader. */
@@ -71,6 +73,7 @@ export const SPRITE_INDEX: Record<VisitorKind | DecorationKind, number> = {
   leaves: 9,
   tumbleweed: 10,
   turtle: 11,
+  cat: 12,
   rock: 16,
   lilyPad: 17,
   iceberg: 18,
@@ -79,6 +82,8 @@ export const SPRITE_INDEX: Record<VisitorKind | DecorationKind, number> = {
   cactus: 21,
   palm: 22,
   reed: 23,
+  yarn: 24,
+  pawPrints: 25,
 };
 
 type Zone = "land" | "shallows" | "open";
@@ -91,6 +96,8 @@ const ZONE: Record<DecorationKind, Zone> = {
   iceberg: "open",
   flower: "open",
   cactus: "open",
+  yarn: "open",
+  pawPrints: "open",
 };
 
 export const DECORATION_SIZE: Record<DecorationKind, number> = {
@@ -102,6 +109,8 @@ export const DECORATION_SIZE: Record<DecorationKind, number> = {
   cactus: 11,
   palm: 16,
   reed: 9,
+  yarn: 7,
+  pawPrints: 10,
 };
 
 /** Upright scenery keeps its orientation; floating things turn freely. */
@@ -114,6 +123,8 @@ export const ROTATES: Record<DecorationKind, boolean> = {
   cactus: false,
   palm: false,
   reed: false,
+  yarn: true,
+  pawPrints: true,
 };
 
 export const RULES = {

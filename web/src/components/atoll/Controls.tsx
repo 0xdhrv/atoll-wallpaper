@@ -239,6 +239,8 @@ const SCENERY_LABEL: Record<DecorationKind, string> = {
   cactus: "cacti",
   palm: "palms",
   reed: "reeds",
+  yarn: "yarn",
+  pawPrints: "paw prints",
 };
 
 export function ThemePicker() {
