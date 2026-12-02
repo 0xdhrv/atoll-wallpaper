@@ -4,14 +4,13 @@ The site for [Atoll](../README.md): Astro on Cloudflare Workers, with Vite+ for 
 formatting, type checks and tests, Tailwind CSS v4 and shadcn. The home page runs a live
 Atoll scene in the browser (`AtollStage`).
 
-| Layer       | Tool                                                                |
-| ----------- | ------------------------------------------------------------------- |
-| Framework   | Astro 7, `@astrojs/cloudflare` (Workers), `@astrojs/react` islands  |
-| Toolchain   | Vite+ (`vp`): Oxlint (type-aware), Oxfmt, Vitest, task runner       |
-| Styling     | Tailwind CSS v4 (`@tailwindcss/vite`), shadcn `base-lyra` + Base UI |
-| Git hooks   | Lefthook (pre-commit, pre-push, commit-msg)                         |
-| Code health | fallow (dead code, dupes, complexity, audit, security candidates)   |
-| Security    | gitleaks, osv-scanner, zizmor, Dependabot                           |
+| Layer     | Tool                                                                |
+| --------- | ------------------------------------------------------------------- |
+| Framework | Astro 7, `@astrojs/cloudflare` (Workers), `@astrojs/react` islands  |
+| Toolchain | Vite+ (`vp`): Oxlint (type-aware), Oxfmt, Vitest, task runner       |
+| Styling   | Tailwind CSS v4 (`@tailwindcss/vite`), shadcn `base-lyra` + Base UI |
+| Git hooks | Lefthook (pre-commit, pre-push, commit-msg)                         |
+| Security  | gitleaks, osv-scanner, Dependabot                                   |
 
 Run every command below from `web/`. CI lives at the repository root in
 `.github/workflows/web.yml` and runs only when `web/` changes.
@@ -45,8 +44,7 @@ Vite server or build and bypass Astro.
 | `vp test`          | Vitest (`src/**/*.test.ts`, `tests/**/*.test.ts`)                    |
 | `vp run typecheck` | `wrangler types` then `astro check`                                  |
 | `vp run check`     | lint, format check, typecheck and tests: what CI gates on            |
-| `vp run quality`   | `fallow health`, `fallow dead-code`, `fallow dupes`                  |
-| `vp run security`  | `fallow security` (+ hardcoded secrets), gitleaks, osv-scanner       |
+| `vp run security`  | gitleaks, osv-scanner                                                |
 | `vp run deploy`    | build and `wrangler deploy`                                          |
 
 All lint, format and test config lives in `vite.config.ts`.
@@ -155,27 +153,21 @@ swap one, replace the files under the same names or change the list in
 
 ## Quality and security
 
-| Concern                                   | Tool                                        | Runs                              |
-| ----------------------------------------- | ------------------------------------------- | --------------------------------- |
-| Lint, format, types                       | `vp lint`, `vp fmt`, `astro check`          | pre-commit, pre-push, CI          |
-| Dead code, dupes, complexity, cycles      | fallow                                      | pre-push (`audit`), CI (full)     |
-| Risky patterns, hardcoded secrets in code | `fallow security`                           | CI                                |
-| Secrets in staged changes and history     | gitleaks                                    | pre-commit (staged), CI (history) |
-| Vulnerable dependencies                   | osv-scanner on `pnpm-lock.yaml`             | CI, lockfile changes, weekly      |
-| Workflow security                         | zizmor                                      | CI when `.github/` changes        |
-| Dependency updates                        | Dependabot, grouped weekly, actions on SHAs | weekly                            |
+| Concern                               | Tool                                        | Runs                              |
+| ------------------------------------- | ------------------------------------------- | --------------------------------- |
+| Lint, format, types                   | `vp lint`, `vp fmt`, `astro check`          | pre-commit, pre-push, CI          |
+| Secrets in staged changes and history | gitleaks                                    | pre-commit (staged), CI (history) |
+| Vulnerable dependencies               | osv-scanner on `pnpm-lock.yaml`             | CI, lockfile changes, weekly      |
+| Dependency updates                    | Dependabot, grouped weekly, actions on SHAs | weekly                            |
 
 **Hooks** (`lefthook.yml`) stay fast. Pre-commit formats and lints staged files (fixes are
-re-staged) and scans them with gitleaks. Pre-push runs typecheck, tests and `fallow audit`,
+re-staged) and scans them with gitleaks. Pre-push runs typecheck and tests,
 and skips jobs when no relevant files changed. Commit messages follow Conventional Commits.
 CI is the real gate: skip hooks with `--no-verify` or `LEFTHOOK=0`. Lefthook is the only
 hook manager; don't enable `vp hooks` or Husky.
 
-**Suppressions** sit next to what they suppress and each one has a reason:
-`.fallowrc.json` (false positives), `osv-scanner.toml` (ignores with an expiry date), and
-inline `fallow-ignore-next-line` comments. `fallow security` needs two passes, because
-`hardcoded-secret` only runs when explicitly included and `include` is a whitelist. The
-second pass uses `.fallowrc.secrets.json`.
+**Suppressions** each carry a reason: `osv-scanner.toml` (with an expiry date) and
+`.gitleaksignore` (fingerprints of false positives).
 
 Report vulnerabilities as described in [SECURITY.md](../SECURITY.md).
 

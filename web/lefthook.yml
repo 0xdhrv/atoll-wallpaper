@@ -35,13 +35,6 @@ pre-push:
       run: pnpm exec vp test run
       skip: [merge, rebase]
 
-    # Fails on a `fail` verdict for findings this branch introduces against main
-    # (the merge-base with origin/main, or FALLOW_AUDIT_BASE when set).
-    - name: audit
-      glob: "*.{js,jsx,mjs,cjs,ts,tsx,astro,css,json}"
-      run: pnpm exec fallow audit
-      skip: [merge, rebase]
-
 commit-msg:
   jobs:
     - name: commitlint

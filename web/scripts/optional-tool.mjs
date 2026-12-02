@@ -20,7 +20,6 @@ if (!binary || !Object.hasOwn(INSTALL, binary)) {
 }
 
 // `binary` is allowlisted above and no shell is involved; args come from our own scripts.
-// fallow-ignore-next-line security-sink
 const result = spawnSync(binary, args, { stdio: "inherit" });
 
 if (result.error && "code" in result.error && result.error.code === "ENOENT") {
