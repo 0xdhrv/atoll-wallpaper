@@ -14,7 +14,7 @@
     "astro": "astro",
     "generate-types": "wrangler types",
     "typecheck": "wrangler types && astro check",
-    "check": "vp lint && vp fmt --check && pnpm run typecheck && vp test run",
+    "check": "pnpm run typecheck && vp lint && vp fmt --check && vp test run",
     "security": "node scripts/optional-tool.mjs gitleaks git --redact --no-banner && node scripts/optional-tool.mjs osv-scanner scan source --lockfile=pnpm-lock.yaml",
     "prepare": "lefthook install",
     "og": "node scripts/og.mjs",

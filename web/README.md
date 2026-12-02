@@ -43,7 +43,7 @@ Vite server or build and bypass Astro.
 | `vp fmt`           | Oxfmt, with import sorting and Tailwind class sorting (`.astro` too) |
 | `vp test`          | Vitest (`src/**/*.test.ts`, `tests/**/*.test.ts`)                    |
 | `vp run typecheck` | `wrangler types` then `astro check`                                  |
-| `vp run check`     | lint, format check, typecheck and tests: what CI gates on            |
+| `vp run check`     | typecheck, lint, format check and tests: what CI gates on            |
 | `vp run security`  | gitleaks, osv-scanner                                                |
 | `vp run deploy`    | build and `wrangler deploy`                                          |
 
