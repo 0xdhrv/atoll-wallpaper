@@ -3,13 +3,17 @@ allowBuilds:
   lefthook: true
   workerd: true
 catalog:
-  vite: npm:@voidzero-dev/vite-plus-core@1.4.0
-  vite-plus: 1.4.0
+  vite: npm:@voidzero-dev/vite-plus-core@1.5.1
+  vite-plus: 1.5.1
 minimumReleaseAgeExclude:
   - miniflare@5.20261023.3-beta
   - wrangler@4.156.0
 overrides:
   vite@*: "catalog:"
+  ws@<8.23.0: ">=8.23.0"
+  # Pinned: a 2.0 beta resolved next to @emnapi/core 1.x breaks `astro check`.
+  "@emnapi/core": 1.11.3
+  "@emnapi/runtime": 1.11.3
 peerDependencyRules:
   allowAny:
     - vite

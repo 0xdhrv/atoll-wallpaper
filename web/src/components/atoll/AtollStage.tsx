@@ -141,11 +141,12 @@ export default function AtollStage({ initial, screenWidth }: Props) {
       setLabelsShown(true);
     };
 
-    let prev: AtollState | null = null;
+    const last: { current: AtollState | null } = { current: null };
     // Resizing re-clamps icons; that jumps, it doesn't animate.
-    let resizing = false;
+    const resizing = { current: false };
     const sync = () => {
       const s = getState();
+      const prev = last.current;
       const first = prev === null;
       const { theme, light, palette } = lightFor(s);
       if (first || s.themeId !== prev!.themeId) {
@@ -164,7 +165,7 @@ export default function AtollStage({ initial, screenWidth }: Props) {
       }
       let relabel = first || s.namedIslands !== prev!.namedIslands || s.settings !== prev!.settings;
       if (first || s.items !== prev!.items) {
-        const animate = !first && !resizing && prev!.items.length > 0;
+        const animate = !first && !resizing.current && prev!.items.length > 0;
         engine.setRects(desktopRects(s.items), animate);
         if (animate && !engine.reducedMotion) setLabelsShown(false);
         relabel = true;
@@ -177,7 +178,7 @@ export default function AtollStage({ initial, screenWidth }: Props) {
       } else {
         engine.steering ??= { x: 0, y: 0 };
       }
-      prev = s;
+      last.current = s;
     };
 
     const resize = () => {
@@ -194,10 +195,10 @@ export default function AtollStage({ initial, screenWidth }: Props) {
       const s = getState();
       const placed =
         s.items.length === 0 ? initialItems(w, h) : s.items.map((it) => clampItem(it, w, h));
-      resizing = true;
+      resizing.current = true;
       setState({ screen: { w, h }, items: placed, ready: true });
       sync();
-      resizing = false;
+      resizing.current = false;
     };
 
     sync();
