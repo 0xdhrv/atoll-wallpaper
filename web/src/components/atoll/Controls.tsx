@@ -134,7 +134,7 @@ function Note({ children }: { children: React.ReactNode }) {
 
 /** 24 px outer radius = 8 px control radius + 16 px padding, so corners nest. */
 function Panel({ children }: { children: React.ReactNode }) {
-  return <div className="grid gap-4 rounded-3xl border border-border p-4">{children}</div>;
+  return <div className="grid gap-4 rounded-xl border border-border p-4">{children}</div>;
 }
 
 function Swatch({ colors }: { colors: string[] }) {
