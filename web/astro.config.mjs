@@ -108,9 +108,9 @@ const fonts = [
       ],
     },
   },
-  // Geist Pixel (OFL, from Google Fonts) for display lines. One weight, so headings
-  // set at 400; font-synthesis is off, so nothing fakes a bolder cut. Ranges are
-  // Google's latin and latin-ext splits.
+  // Geist Pixel (OFL) from the `geist` package: the full Square cut, every glyph and
+  // OpenType feature in one 28 KB file. One weight, so headings set at 400;
+  // font-synthesis is off, so nothing fakes a bolder cut.
   {
     provider: fontProviders.local(),
     name: "Geist Pixel",
@@ -119,22 +119,10 @@ const fonts = [
     options: {
       variants: [
         {
-          src: [`${FONTS}/geist-pixel/geist-pixel-latin.woff2`],
+          src: ["./node_modules/geist/dist/fonts/geist-pixel/GeistPixel-Square.woff2"],
           weight: 400,
           style: "normal",
           display: "swap",
-          unicodeRange: ranges(
-            "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
-          ),
-        },
-        {
-          src: [`${FONTS}/geist-pixel/geist-pixel-latin-ext.woff2`],
-          weight: 400,
-          style: "normal",
-          display: "swap",
-          unicodeRange: ranges(
-            "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF",
-          ),
         },
       ],
     },

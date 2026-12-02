@@ -136,12 +136,15 @@ current numbers.
 ## Fonts
 
 The type follows site-26: Inter (body), Cormorant Garamond (serif), Berkeley Mono (code)
-and a handwriting face. They load through Astro's Fonts API (`astro.config.mjs`); only the
+and a handwriting face, plus Geist Pixel for display lines. They load through Astro's Fonts API (`astro.config.mjs`); only the
 Inter core is preloaded. Each font is a core file plus an extended file split by
 `unicode-range`.
 
 - **Inter and Cormorant Garamond** are under the SIL Open Font License, so they're
   committed in `src/assets/fonts/` with their licenses in `licenses/`.
+- **Geist Pixel**, the display face, comes from the [`geist`](https://www.npmjs.com/package/geist)
+  package (SIL Open Font License): the full Square cut in one file, so it has no
+  `unicode-range` split.
 - **Berkeley Mono and the handwriting font** are commercially licensed for use, not
   redistribution. `src/assets/fonts/licensed/` is gitignored: put your own licensed copies
   there to get them locally. Without them the site builds with fallbacks.

@@ -21,6 +21,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 Fonts in src/assets/fonts are licensed separately: Inter and Cormorant Garamond
-under the SIL Open Font License 1.1 (see licenses/); the files in
+under the SIL Open Font License 1.1 (see licenses/), as is Geist Pixel, loaded from
+the geist package; the files in
 src/assets/fonts/licensed/ under their owners' commercial licenses, which this
 MIT license does not cover.
