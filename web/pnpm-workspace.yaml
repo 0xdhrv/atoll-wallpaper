@@ -9,6 +9,8 @@ minimumReleaseAgeExclude:
   - miniflare@5.20261023.3-beta
   - wrangler@4.156.0
 overrides:
+  # geist only ships font files here; its Next.js peer is never used.
+  "geist>next": "-"
   vite@*: "catalog:"
   ws@<8.23.0: ">=8.23.0"
   # Pinned: a 2.0 beta resolved next to @emnapi/core 1.x breaks `astro check`.
