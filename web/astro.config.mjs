@@ -39,6 +39,9 @@ const fonts = [
     name: "Inter",
     cssVariable: "--font-inter-core",
     fallbacks: ["sans-serif"],
+    // The computed metrics for this subset come out at a 2254% size-adjust, which draws the
+    // fallback twenty times too big. A plain sans-serif shifts a little instead.
+    optimizedFallbacks: false,
     options: {
       variants: [
         {
