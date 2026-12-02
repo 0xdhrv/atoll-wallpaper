@@ -1,0 +1,2 @@
+# False positive: "final-final-v3.key" is a fake Keynote filename in the "Make a mess" desktop (src/lib/atoll/desktop.ts).
+353e2b3b71a3ce51451db0948df25476bef64dc0:web/src/lib/atoll/desktop.ts:generic-api-key:101
