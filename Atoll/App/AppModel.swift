@@ -55,6 +55,16 @@ final class AppModel {
     var mirrorEnabled: Bool { didSet { store.set(mirrorEnabled, "mirror"); mirrorChanged(oldValue) } }
     var namedIslands: Bool { didSet { store.set(namedIslands, "namedIslands"); applyOptions() } }
     var randomMode: Bool { didSet { store.set(randomMode, "randomMode"); scheduleRandom() } }
+    /// Isometric view for every scene: raised islands, clouds and trees, and modelled visitors.
+    var isometric: Bool {
+        didSet {
+            guard isometric != oldValue else { return }
+            store.set(isometric, "isometric")
+            applySettingsNow()
+            refreshThumbnails()
+            scheduleMirror()
+        }
+    }
     var randomInterval: RandomInterval { didSet { store.randomInterval = randomInterval; scheduleRandom() } }
     var playMode = false { didSet { if !playMode { setSteering(nil) } } }
     /// The easter egg's feedback line in Settings, cleared after a few seconds.
@@ -114,6 +124,7 @@ final class AppModel {
         mirrorEnabled = store.bool("mirror", default: false)
         namedIslands = store.bool("namedIslands", default: false)
         randomMode = store.bool("randomMode", default: false)
+        isometric = store.bool("isometric", default: false)
         randomInterval = store.randomInterval
         lightingMode = UserDefaults.standard.string(forKey: "lightingMode").flatMap(LightingMode.init) ?? .clock
         interactive = store.bool("interactive", default: true)
@@ -156,7 +167,12 @@ final class AppModel {
 
     func theme(_ id: String) -> ThemeDefinition { themes.first { $0.id == id } ?? themes.first ?? .fallback }
 
-    func settings(for id: String) -> ThemeSettings { themeSettings[id] ?? .defaults }
+    /// A scene's own settings, seen through the app-wide view.
+    func settings(for id: String) -> ThemeSettings {
+        var s = themeSettings[id] ?? .defaults
+        s.iso = isometric
+        return s
+    }
 
     func palette(for theme: ThemeDefinition, lighting: Lighting? = nil) -> ThemePalette {
         theme.palette(for: lighting ?? self.lighting)

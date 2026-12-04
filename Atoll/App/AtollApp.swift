@@ -31,6 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         // Shows the welcome again without resetting setup.
         if CommandLine.arguments.contains("--welcome") { windows.showOnboarding() }
+        // Opens Settings at launch, for checking the panes.
+        if CommandLine.arguments.contains("--settings") { windows.showSettings() }
         #endif
     }
 

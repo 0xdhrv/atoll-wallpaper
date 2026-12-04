@@ -1,7 +1,7 @@
 import AtollCore
 import SwiftUI
 
-/// FR-07: status line first, then Theme, Pause, Refresh, Settings, Turn off, Quit.
+/// FR-07: status line first, then Scene, Isometric view, Pause, Refresh, Settings, Turn off, Quit.
 struct MenuContent: View {
     let model: AppModel
     let windows: WindowManager
@@ -17,14 +17,19 @@ struct MenuContent: View {
         }
         Divider()
 
-        Menu("Theme") {
-            ForEach(model.themes) { theme in
+        Menu("Scene") {
+            ForEach(model.sceneOrder) { theme in
                 Toggle(theme.name, isOn: Binding(
                     get: { model.activeThemeID == theme.id },
                     set: { _ in model.selectTheme(theme.id) }
                 ))
             }
         }
+        Toggle("Isometric view", isOn: Binding(
+            get: { model.isometric },
+            set: { model.isometric = $0 }
+        ))
+        .disabled(model.isOff)
         Toggle("Pause animation", isOn: Binding(
             get: { model.pausedByUser },
             set: { model.pausedByUser = $0 }

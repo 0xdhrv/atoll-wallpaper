@@ -217,7 +217,7 @@ public struct ThemeDefinition: Codable, Hashable, Sendable, Identifiable {
     public var settingsSchema: [SettingKey] {
         var keys: [SettingKey] = [.brightness]
         if visitor != nil { keys.append(.visitors) }
-        keys += [.pixelArt, .pixelSize]
+        keys += [.pixelArt, .pixelSize, .height]
         switch generator {
         case .shore: keys += [.distance, .winding]
         case .clearing: keys += [.distance]
@@ -265,7 +265,7 @@ public func loadThemes(_ files: [Data]) -> (themes: [ThemeDefinition], rejected:
 // MARK: - Settings
 
 public enum SettingKey: String, Codable, CaseIterable, Hashable, Sendable {
-    case brightness, distance, winding, cloudSize, cloudCover, visitors, pixelArt, pixelSize
+    case brightness, distance, winding, cloudSize, cloudCover, visitors, pixelArt, pixelSize, iso, height
 
     public var label: String {
         switch self {
@@ -277,6 +277,8 @@ public enum SettingKey: String, Codable, CaseIterable, Hashable, Sendable {
         case .visitors: return "Ambient visitors"
         case .pixelArt: return "Pixel art"
         case .pixelSize: return "Pixel size"
+        case .iso: return "Isometric view"
+        case .height: return "Height"
         }
     }
 
@@ -284,6 +286,7 @@ public enum SettingKey: String, Codable, CaseIterable, Hashable, Sendable {
         switch self {
         case .brightness, .visitors: return "General"
         case .pixelArt, .pixelSize: return "Style"
+        case .iso, .height: return "Isometric view"
         case .distance, .winding: return "Shoreline"
         case .cloudSize: return "Around icons"
         case .cloudCover: return "Clouds"
@@ -300,6 +303,8 @@ public enum SettingKey: String, Codable, CaseIterable, Hashable, Sendable {
         case .visitors: return "Show the kayak, kite flier and other small visitors."
         case .pixelArt: return "Draw the landscape as pixel art, with dithered water and stepped motion."
         case .pixelSize: return "How big each pixel is."
+        case .iso: return "Tilt the scene into 3D, with raised islands, clouds and trees, and modelled visitors."
+        case .height: return "How tall islands, clouds and trees stand in the isometric view."
         }
     }
 
@@ -310,19 +315,21 @@ public enum SettingKey: String, Codable, CaseIterable, Hashable, Sendable {
         case .winding, .cloudCover: return 0...100
         case .visitors, .pixelArt: return 0...1
         case .pixelSize: return 2...8
+        case .iso: return 0...1
+        case .height: return 8...32
         }
     }
 
-    public var step: Double? { self == .pixelSize ? 1 : nil }
+    public var step: Double? { self == .pixelSize || self == .height ? 1 : nil }
 
-    public var isToggle: Bool { self == .visitors || self == .pixelArt }
+    public var isToggle: Bool { self == .visitors || self == .pixelArt || self == .iso }
 
     public func format(_ v: Double) -> String {
         switch self {
         case .brightness, .cloudCover: return "\(Int(v.rounded()))%"
-        case .distance, .cloudSize, .pixelSize: return "\(Int(v.rounded())) pt"
+        case .distance, .cloudSize, .pixelSize, .height: return "\(Int(v.rounded())) pt"
         case .winding: return "\(Int(v.rounded()))"
-        case .visitors, .pixelArt: return v >= 0.5 ? "On" : "Off"
+        case .visitors, .pixelArt, .iso: return v >= 0.5 ? "On" : "Off"
         }
     }
 }
@@ -343,6 +350,10 @@ public struct ThemeSettings: Codable, Hashable, Sendable {
     public var pixelArt: Bool = true
     /// Points per pixel-art pixel, 2–8.
     public var pixelSize: Double = 4
+    /// Isometric view: raised tile islands and 3D visitors.
+    public var iso: Bool = false
+    /// Isometric island, cloud or tree height in points, 8–32.
+    public var height: Double = 24
 
     public init() {}
 
@@ -358,6 +369,8 @@ public struct ThemeSettings: Codable, Hashable, Sendable {
         visitors = try c.decodeIfPresent(Bool.self, forKey: .visitors) ?? d.visitors
         pixelArt = try c.decodeIfPresent(Bool.self, forKey: .pixelArt) ?? d.pixelArt
         pixelSize = try c.decodeIfPresent(Double.self, forKey: .pixelSize) ?? d.pixelSize
+        iso = try c.decodeIfPresent(Bool.self, forKey: .iso) ?? d.iso
+        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? d.height
     }
 
     public static let defaults = ThemeSettings()
@@ -376,6 +389,8 @@ public struct ThemeSettings: Codable, Hashable, Sendable {
             case .visitors: return visitors ? 1 : 0
             case .pixelArt: return pixelArt ? 1 : 0
             case .pixelSize: return pixelSize
+            case .iso: return iso ? 1 : 0
+            case .height: return height
             }
         }
         set {
@@ -389,6 +404,8 @@ public struct ThemeSettings: Codable, Hashable, Sendable {
             case .visitors: visitors = v >= 0.5
             case .pixelArt: pixelArt = v >= 0.5
             case .pixelSize: pixelSize = v.rounded()
+            case .iso: iso = v >= 0.5
+            case .height: height = v.rounded()
             }
         }
     }

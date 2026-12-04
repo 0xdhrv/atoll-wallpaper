@@ -31,6 +31,19 @@ struct DetailUniforms {
     var pad: SIMD2<Float> = .zero
 }
 
+struct IsoBakeUniforms {
+    var count: UInt32
+    var tile: Float
+    var origin: SIMD2<Float>
+    var distance: Float
+    var amp: Float
+    var k: Float
+    var corner: Float
+    var seedOffset: SIMD2<Float>
+    var generator: UInt32
+    var pad: Float = 0
+}
+
 struct CompositeUniforms {
     var plate: SIMD4<Float>
     var edge: SIMD4<Float>
@@ -59,7 +72,15 @@ struct CompositeUniforms {
     var golden: Float
     var cursor: SIMD2<Float>
     var cursorActive: Float
-    var pad: Float = 0
+    var iso: UInt32 = 0
+    var tile: Float = 16
+    var top: Float = 0
+    var beach: Float = 0
+    var slab: Float = 0
+    var maxH: Float = 0
+    var isoPad: Float = 0
+    var origin: SIMD2<Float> = .zero
+    var tileN: SIMD2<Float> = .zero
 }
 
 struct RippleGPU {
@@ -76,6 +97,8 @@ struct VisitorUniforms {
     var viewport: SIMD2<Float>
     var cellPx: Float
     var nightness: Float
+    var iso: UInt32 = 0
+    var pad: Float = 0
 }
 
 struct VisitorGPU {
@@ -86,6 +109,8 @@ struct VisitorGPU {
     var kind: UInt32
     var scale: Float
     var alpha: Float
+    var zTop: Float = 0
+    var modelScale: Float = 1
 }
 
 struct PresentUniforms {
@@ -195,6 +220,7 @@ final class MetalContext {
     let queue: MTLCommandQueue
     let bakeField: MTLComputePipelineState
     let bakeDetail: MTLComputePipelineState
+    let bakeIso: MTLComputePipelineState
     let composite: MTLRenderPipelineState
     let visitors: MTLRenderPipelineState
     let present: MTLRenderPipelineState
@@ -245,6 +271,7 @@ final class MetalContext {
         }
         bakeField = compute("bakeField")
         bakeDetail = compute("bakeDetail")
+        bakeIso = compute("bakeIso")
         composite = render("fullscreenVertex", "compositeFragment", blend: false)
         visitors = render("visitorVertex", "visitorFragment", blend: true)
         present = render("fullscreenVertex", "presentFragment", blend: false)

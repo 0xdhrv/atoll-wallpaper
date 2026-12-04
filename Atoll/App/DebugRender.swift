@@ -6,7 +6,7 @@ import SwiftUI
 /// Developer tool: renders a recorded Finder reply without touching Finder or
 /// the desktop, for checking shaders and themes.
 ///
-///     Atoll.app/Contents/MacOS/Atoll --render <fixture.json> <out-dir> [theme-id ...] [--outlines] [--named]
+///     Atoll.app/Contents/MacOS/Atoll --render <fixture.json> <out-dir> [theme-id ...] [--outlines] [--named] [--smooth] [--iso]
 ///
 /// Uses the running example's display: 1512 × 982 pt at 2×.
 @MainActor
@@ -43,6 +43,7 @@ enum DebugRender {
             do {
                 var settings = ThemeSettings.defaults
                 settings.pixelArt = !flags.contains("--smooth")
+                settings.iso = flags.contains("--iso")
                 let scene = TerrainScene(screen: screen, theme: theme, palette: theme.palette(for: light), settings: settings)
                 scene.lighting = light
                 scene.namedIslands = flags.contains("--named")
@@ -61,7 +62,7 @@ enum DebugRender {
                 let start = Date()
                 guard let image = scene.renderImage(time: renderTime, animateWater: true) else { continue }
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
-                let name = "\(theme.id)-\(Int(minutes / 60))h\(flags.contains("--ripple") ? "-ripple" : "")\(flags.contains("--smooth") ? "-smooth" : "").png"
+                let name = "\(theme.id)-\(Int(minutes / 60))h\(flags.contains("--ripple") ? "-ripple" : "")\(flags.contains("--smooth") ? "-smooth" : "")\(flags.contains("--iso") ? "-iso" : "").png"
                 let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
                 try? png?.write(to: outDir.appendingPathComponent(name))
                 print("\(name) \(image.width)x\(image.height) \(ms) ms, visitors: \(scene.visitors.count)")

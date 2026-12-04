@@ -7,40 +7,33 @@ private struct SceneTarget: Identifiable {
     let id: String
 }
 
-/// The scene on your desktop, then every scene as a numbered list. 1–9 apply
-/// the first nine from the keyboard; Customize… opens a scene's settings.
+/// The scene on your desktop with the view switch, then every scene as a
+/// gallery grouped by kind. Clicking a card puts it on the desktop; 1–9 pick
+/// the first nine from the keyboard.
 struct ScenesPane: View {
     @Bindable var model: AppModel
     @State private var editing: SceneTarget?
 
     var body: some View {
-        let order = model.sceneOrder
         Form {
             AttentionCallout(model: model)
             current
+            ForEach(groups, id: \.title) { group in
+                Section(group.title) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: 4),
+                              alignment: .leading, spacing: 14) {
+                        ForEach(group.themes) { theme in
+                            SceneCard(model: model, theme: theme, number: number(of: theme)) {
+                                editing = SceneTarget(id: theme.id)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
             Section {
-                ForEach(Array(order.enumerated()), id: \.element.id) { index, theme in
-                    SceneRow(model: model, index: index, theme: theme) {
-                        editing = SceneTarget(id: theme.id)
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("Scenes")
-                    Spacer()
-                    Toggle("Shuffle", isOn: $model.randomMode)
-                        .toggleStyle(.checkbox)
-                        .help("Switch to a different scene on a schedule.")
-                    Picker("Shuffle interval", selection: $model.randomInterval) {
-                        ForEach(RandomInterval.allCases) { Text($0.label).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .disabled(!model.randomMode)
-                }
-                .controlSize(.small)
             } footer: {
-                Text("Press 1–9 to switch scenes while this window is in front.")
+                Text("Press 1–9 to switch to the first nine scenes while this window is in front. Right-click a scene to customize it.")
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -52,10 +45,24 @@ struct ScenesPane: View {
         .overlay(alignment: .bottom) { EggNote(model: model) }
     }
 
+    private var groups: [(title: String, themes: [ThemeDefinition])] {
+        let order = model.sceneOrder
+        return [(GeneratorKind.shore, "Islands"), (.canopy, "Clouds"), (.clearing, "Clearings")].compactMap { kind, title in
+            let themes = order.filter { $0.generator == kind }
+            return themes.isEmpty ? nil : (title, themes)
+        }
+    }
+
+    /// 1–9 for the first nine scenes, in gallery order.
+    private func number(of theme: ThemeDefinition) -> Int? {
+        guard let i = model.sceneOrder.firstIndex(where: { $0.id == theme.id }), i < 9 else { return nil }
+        return i + 1
+    }
+
     private var current: some View {
         let theme = model.activeTheme
         return Section("On your desktop") {
-            HStack(spacing: 14) {
+            HStack(alignment: .top, spacing: 16) {
                 LivePreview(model: model, themeID: theme.id, width: 196, lighting: model.lighting)
                     .frame(width: 196, height: 196 / previewAspect)
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -64,58 +71,115 @@ struct ScenesPane: View {
                             .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
                     )
                     .accessibilityLabel("Live preview of \(theme.name)")
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(theme.name).font(.title3.weight(.semibold))
-                    Text(model.statusText)
-                        .font(.callout).foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(theme.name).font(.title3.weight(.semibold))
+                        Text(model.statusText)
+                            .font(.callout).foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Picker("View", selection: $model.isometric) {
+                        Label("Flat", systemImage: "square").tag(false)
+                        Label("Isometric", systemImage: "cube").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .help("Isometric tilts every scene into 3D: raised islands, clouds and trees, and modelled visitors.")
+                    .accessibilityLabel("View")
+                    Button("Customize \(theme.name)…") { editing = SceneTarget(id: theme.id) }
                 }
-                Spacer(minLength: 8)
-                Button("Customize…") { editing = SceneTarget(id: theme.id) }
+                .padding(.top, 2)
+                Spacer(minLength: 0)
             }
             .padding(.vertical, 4)
+            LabeledContent {
+                HStack(spacing: 8) {
+                    Picker("Shuffle interval", selection: $model.randomInterval) {
+                        ForEach(RandomInterval.allCases) { Text($0.label).tag($0) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(!model.randomMode)
+                    Toggle("Shuffle scenes", isOn: $model.randomMode)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+            } label: {
+                Text("Shuffle scenes")
+                Text("Switch to a different scene on a schedule.")
+            }
         }
     }
 }
 
-private struct SceneRow: View {
+/// One scene in the gallery: click to put it on the desktop. The scene in use
+/// carries an accent ring; the ring's space is always reserved, so nothing moves.
+private struct SceneCard: View {
     let model: AppModel
-    let index: Int
     let theme: ThemeDefinition
+    let number: Int?
     let onCustomize: () -> Void
+    @State private var hovering = false
 
     private var isActive: Bool { model.activeThemeID == theme.id }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text("\(index + 1)")
-                .font(.body.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 22, alignment: .trailing)
-                .accessibilityHidden(true)
-            SceneThumbnail(model: model, theme: theme)
-                .frame(width: 44, height: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(theme.name).fontWeight(.medium).lineLimit(1)
-                Text(theme.generatorTag)
-                    .font(.caption).foregroundStyle(.secondary)
+        Button { model.selectTheme(theme.id) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                SceneThumbnail(model: model, theme: theme)
+                    .aspectRatio(previewAspect, contentMode: .fit)
+                    .padding(3)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.accentColor, lineWidth: 2)
+                            .opacity(isActive ? 1 : 0)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.25), lineWidth: 1)
+                            .opacity(hovering && !isActive ? 1 : 0)
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        if isActive {
+                            Image(systemName: "checkmark.circle.fill")
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, Color.accentColor)
+                                .font(.system(size: 15))
+                                .padding(6)
+                        }
+                    }
+                HStack(spacing: 4) {
+                    Text(theme.name)
+                        .font(.callout)
+                        .foregroundStyle(isActive ? .primary : .secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let number {
+                        Text("\(number)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 3)
             }
-            Spacer(minLength: 8)
-            if isActive {
-                Label("In use", systemImage: "checkmark.circle")
-                    .foregroundStyle(.secondary)
-            } else {
-                Button("Use") { model.selectTheme(theme.id) }
-                    .accessibilityLabel("Use \(theme.name)")
-            }
-            Button("Customize…", action: onCustomize)
-                .accessibilityLabel("Customize \(theme.name)")
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 2)
-        .buttonStyle(.borderless)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Scene \(index + 1), \(theme.name)\(isActive ? ", in use" : "")")
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button("Use \(theme.name)") { model.selectTheme(theme.id) }
+                .disabled(isActive)
+            Button("Customize \(theme.name)…", action: onCustomize)
+        }
+        .help(isActive ? "\(theme.name) is on your desktop. Right-click to customize." : "Put \(theme.name) on your desktop. Right-click to customize.")
+        .accessibilityLabel(theme.name)
+        .accessibilityValue(isActive ? "In use" : "")
+        .accessibilityHint("Puts this scene on your desktop.")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityAction(named: "Customize") { onCustomize() }
     }
 }
 
@@ -209,10 +273,10 @@ private struct SceneSheet: View {
         model.commitSettings(themeID: themeID)
     }
 
-    /// Pixel size only matters while Pixel art is on.
+    /// Pixel size only matters while Pixel art is on, height while the view is isometric.
     private var visibleKeys: [SettingKey] {
-        let pixelArt = model.settings(for: themeID).pixelArt
-        return theme.settingsSchema.filter { $0 != .pixelSize || pixelArt }
+        let s = model.settings(for: themeID)
+        return theme.settingsSchema.filter { ($0 != .pixelSize || s.pixelArt) && ($0 != .height || model.isometric) }
     }
 
     private var sections: [String] {

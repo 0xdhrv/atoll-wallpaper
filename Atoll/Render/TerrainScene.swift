@@ -24,6 +24,8 @@ final class TerrainScene {
     private var fieldTex: MTLTexture?
     private var detailTex: MTLTexture?
     private var overlayTex: MTLTexture?
+    /// Isometric view: coast distance at each world tile's centre.
+    private var tilesTex: MTLTexture?
     private var needsBake = true
     private var needsOverlay = true
     private var bakedWhileAnimating = false
@@ -92,6 +94,7 @@ final class TerrainScene {
 
     func setTheme(_ theme: ThemeDefinition, palette: ThemePalette, settings: ThemeSettings) {
         let themeChanged = theme.id != self.theme.id
+        let viewChanged = settings.iso != self.settings.iso || (settings.iso && settings.height != self.settings.height)
         self.theme = theme
         self.palette = palette
         self.settings = settings
@@ -99,6 +102,10 @@ final class TerrainScene {
         if themeChanged {
             respawnVisitors()
             placeScenery()
+        } else if viewChanged {
+            // Islands stand somewhere else on screen: move what stands on them.
+            placeScenery()
+            validateVisitors()
         }
         needsBake = true
         needsOverlay = true
@@ -106,7 +113,7 @@ final class TerrainScene {
 
     /// True over open water or ground, clear of every icon and label.
     func isOpen(at p: CGPoint) -> Bool {
-        let f = fieldValue(at: p, shapes: settledShapes(), params: params) - params.windingAmplitude
+        let f = surface(settledShapes())(p) - params.windingAmplitude
         return f > 6 && distanceToRects(p, rects: rects.map(\.bounds), scale: Double(screen.scale)) > VisitorRules.iconClearance
     }
 
@@ -154,7 +161,7 @@ final class TerrainScene {
         decorations = placeDecorations(
             kinds: theme.decorations, count: count, bounds: CGRect(origin: .zero, size: pixelSize),
             rects: rects.map(\.bounds), scale: Double(screen.scale),
-            field: { fieldValue(at: $0, shapes: shapes, params: params) },
+            field: surface(shapes),
             amplitude: params.windingAmplitude, seed: h.value
         )
     }
@@ -246,6 +253,7 @@ final class TerrainScene {
         enc.setRenderPipelineState(ctx.composite)
         enc.setFragmentTexture(detailTex, index: 0)
         enc.setFragmentTexture(overlayTex ?? detailTex, index: 1)
+        enc.setFragmentTexture(iso ? (tilesTex ?? detailTex) : detailTex, index: 2)
         enc.setFragmentBytes(&u, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
         var gpuRipples = ripples.map {
             RippleGPU(center: SIMD2(Float($0.center.x), Float($0.center.y)), age: Float(max(0, time - $0.start)),
@@ -274,7 +282,7 @@ final class TerrainScene {
     }
 
     private func compositeUniforms(time: Double, animate: Bool) -> CompositeUniforms {
-        CompositeUniforms(
+        var u = CompositeUniforms(
             plate: palette.plate.simd, edge: palette.edge.simd, line: palette.line.simd,
             near: palette.near.simd, far: palette.far.simd, accent: palette.accent.simd, shadow: palette.shadow.simd,
             time: Float(time.truncatingRemainder(dividingBy: 3600)),
@@ -298,9 +306,25 @@ final class TerrainScene {
             cursor: SIMD2(Float(cursor?.x ?? -9999), Float(cursor?.y ?? -9999)),
             cursorActive: cursor == nil ? 0 : 1
         )
+        if iso, let tilesTex {
+            let grid = isoGrid()
+            u.iso = 1
+            u.tile = Float(grid.tile)
+            u.top = Float(grid.heights.top)
+            u.beach = Float(grid.heights.beach)
+            u.slab = Float(grid.heights.slab)
+            u.maxH = Float(grid.heights.maxH)
+            u.origin = SIMD2(Float(grid.origin.x), Float(grid.origin.y))
+            u.tileN = SIMD2(Float(tilesTex.width), Float(tilesTex.height))
+        }
+        return u
     }
 
     private func bake(commandBuffer: MTLCommandBuffer, time: Double) {
+        if iso {
+            bakeIso(commandBuffer: commandBuffer, time: time)
+            return
+        }
         guard let fieldTex, let detailTex, let enc = commandBuffer.makeComputeCommandEncoder() else { return }
         let shapes = animator.shapes(at: time)
         var gpu = shapes.map {
@@ -331,6 +355,38 @@ final class TerrainScene {
         enc.setTexture(detailTex, index: 1)
         enc.setBytes(&du, length: MemoryLayout<DetailUniforms>.stride, index: 0)
         dispatch(enc, ctx.bakeDetail, width: detailTex.width, height: detailTex.height)
+        enc.endEncoding()
+    }
+
+    private func bakeIso(commandBuffer: MTLCommandBuffer, time: Double) {
+        let grid = isoGrid()
+        if tilesTex?.width != grid.count {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: grid.count, height: grid.count, mipmapped: false)
+            d.usage = [.shaderRead, .shaderWrite]
+            d.storageMode = .private
+            tilesTex = ctx.device.makeTexture(descriptor: d)
+        }
+        guard let tilesTex, let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        let scale = Double(screen.scale)
+        var gpu = animator.shapes(at: time).map {
+            let w = isoShape($0, scale: scale, top: grid.heights.top, generator: theme.generator)
+            return ShapeGPU(center: SIMD2(Float(w.center.x), Float(w.center.y)),
+                            halfSize: SIMD2(Float(w.halfSize.width), Float(w.halfSize.height)), t: Float(w.t))
+        }
+        let shapeBuffer = gpu.isEmpty
+            ? ctx.emptyBuffer
+            : ctx.device.makeBuffer(bytes: &gpu, length: MemoryLayout<ShapeGPU>.stride * gpu.count, options: .storageModeShared)
+        let wp = isoParams(params, tile: grid.tile)
+        var u = IsoBakeUniforms(
+            count: UInt32(gpu.count), tile: Float(grid.tile), origin: SIMD2(Float(grid.origin.x), Float(grid.origin.y)),
+            distance: Float(wp.distance), amp: Float(wp.windingAmplitude), k: Float(wp.smoothingK), corner: Float(wp.cornerRadius),
+            seedOffset: seedOffset(), generator: theme.generator.gpuIndex
+        )
+        enc.setComputePipelineState(ctx.bakeIso)
+        enc.setTexture(tilesTex, index: 0)
+        enc.setBytes(&u, length: MemoryLayout<IsoBakeUniforms>.stride, index: 0)
+        enc.setBuffer(shapeBuffer, offset: 0, index: 1)
+        dispatch(enc, ctx.bakeIso, width: grid.count, height: grid.count)
         enc.endEncoding()
     }
 
@@ -392,7 +448,7 @@ final class TerrainScene {
         guard theme.generator == .shore, !rects.isEmpty, rects.count <= 512 else { return [] }
         let bounds = rects.map(\.bounds)
         let groups = islandGroups(rects: bounds, joinDistance: 2 * params.distance * Double(screen.scale))
-        let shapes = bounds.map { TerrainShape(rect: $0) }
+        let sample = surface(bounds.map { TerrainShape(rect: $0) })
         let font = NSFontManager.shared.convert(.systemFont(ofSize: 13 * screen.scale), toHaveTrait: .italicFontMask)
         var result: [(String, CGPoint)] = []
         for group in groups {
@@ -412,7 +468,7 @@ final class TerrainScene {
                 let r = CGRect(origin: c, size: size)
                 guard canvas.contains(r) else { continue }
                 let corners = [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.maxX, y: r.maxY)]
-                let clear = corners.allSatisfy { fieldValue(at: $0, shapes: shapes, params: params) - params.windingAmplitude > 16 }
+                let clear = corners.allSatisfy { sample($0) - params.windingAmplitude > 16 }
                 if clear {
                     result.append((name, c))
                     break
@@ -433,10 +489,50 @@ final class TerrainScene {
         animator.settledRects.map { TerrainShape(rect: $0) }
     }
 
-    private func fieldSampler() -> FieldSampler {
-        let shapes = settledShapes()
+    // MARK: - Isometric view
+
+    private var iso: Bool { settings.iso }
+
+    private func isoGrid() -> IsoGrid {
+        let scale = Double(screen.scale)
+        return IsoGrid(size: CGSize(width: Double(pixelSize.width) / scale, height: Double(pixelSize.height) / scale),
+                       cell: params.pixelCell, height: settings.height, generator: theme.generator)
+    }
+
+    /// Coast distance in points before noise at a screen pixel. In the
+    /// isometric view, negative on an island top and otherwise the distance to
+    /// the nearest cliff.
+    private func surface(_ shapes: [TerrainShape]) -> FieldSampler {
         let params = params
-        return { fieldValue(at: $0, shapes: shapes, params: params) - params.windingAmplitude }
+        guard iso else { return { fieldValue(at: $0, shapes: shapes, params: params) } }
+        let grid = isoGrid()
+        let scale = Double(screen.scale)
+        let generator = theme.generator
+        let world = shapes.map { isoShape($0, scale: scale, top: grid.heights.top, generator: generator) }
+        let wp = isoParams(params, tile: grid.tile)
+        return { isoSurface($0, scale: scale, world: world, params: wp, top: grid.heights.top, generator: generator) }
+    }
+
+    /// How far up the screen, in points, a model stands: on the trees or dunes
+    /// around a clearing, and above the treetops for things carried by the wind.
+    private func spriteLift() -> (CGPoint, Double, Bool) -> Double {
+        guard iso, theme.generator == .clearing else { return { _, _, _ in 0 } }
+        let grid = isoGrid()
+        let scale = Double(screen.scale)
+        let world = settledShapes().map { isoShape($0, scale: scale, top: grid.heights.top, generator: .clearing) }
+        let wp = isoParams(params, tile: grid.tile)
+        let dunes = theme.style == .dunes
+        return { p, _, floats in
+            if floats { return grid.heights.top }
+            let f = isoGround(p, scale: scale, world: world, params: wp)
+            return isoClearingHeight(p, scale: scale, field: f, grid: grid, dunes: dunes)
+        }
+    }
+
+    private func fieldSampler() -> FieldSampler {
+        let f = surface(settledShapes())
+        let amp = params.windingAmplitude
+        return { f($0) - amp }
     }
 
     func respawnVisitors() {
@@ -558,37 +654,53 @@ final class TerrainScene {
         guard !visitors.isEmpty || !decorations.isEmpty else { return }
         let cell = Double(pixelCellPixels)
         let pixel = cell >= 1.5
-        var gpu = visitors.map { v -> VisitorGPU in
-            var center = v.position
-            var heading = v.heading
-            if pixel {
-                // Snap to the pixel grid and to eight headings, like a sprite.
-                center = CGPoint(x: (Double(center.x) / cell).rounded() * cell, y: (Double(center.y) / cell).rounded() * cell)
-                heading = (heading / (.pi / 4)).rounded() * (.pi / 4)
-            }
-            return VisitorGPU(center: SIMD2(Float(center.x), Float(center.y)), heading: Float(heading),
-                              phase: Float(pixel ? (v.phase * 8).rounded(.down) / 8 : v.phase),
-                              size: v.kind.spriteSize * (pixel ? 1.4 : 1), kind: v.kind.gpuIndex,
-                              scale: Float(screen.scale), alpha: Float(pixel ? (visitorFade >= 0.5 ? 1 : 0) : visitorFade))
+        let scale = Double(screen.scale)
+        let iso = iso
+        let lift = spriteLift()
+        // Models need more pixel-art cells than flat sprites to read as 3D.
+        let modelBase = pixel ? 1.9 : 1.3
+        func snap(_ p: CGPoint) -> CGPoint {
+            pixel ? CGPoint(x: (Double(p.x) / cell).rounded() * cell, y: (Double(p.y) / cell).rounded() * cell) : p
         }
-        // Scenery first, so visitors pass over it.
-        let scenery = decorations.map { d -> VisitorGPU in
-            var center = d.position
-            if pixel {
-                center = CGPoint(x: (Double(center.x) / cell).rounded() * cell, y: (Double(center.y) / cell).rounded() * cell)
+        /// A sprite, or in the isometric view a model `z` points tall lifted onto what it stands on.
+        func sprite(at p: CGPoint, heading: Double, phase: Double, half: Double, kind: UInt32,
+                    z: Double, floats: Bool, size: Double, alpha: Double) -> VisitorGPU {
+            guard iso else {
+                let c = snap(p)
+                return VisitorGPU(center: SIMD2(Float(c.x), Float(c.y)), heading: Float(heading), phase: Float(phase),
+                                  size: Float(half), kind: kind, scale: Float(scale), alpha: Float(alpha))
             }
-            return VisitorGPU(center: SIMD2(Float(center.x), Float(center.y)),
-                              heading: Float(d.kind.rotates ? d.rotation : 0),
-                              // The phase seeds each piece's shape and colour; only palms and reeds sway over time.
-                              phase: Float(d.kind == .palm || d.kind == .reed
-                                  ? (pixel ? ((time + d.phase) * 4).rounded(.down) / 4 : time + d.phase)
-                                  : d.phase),
-                              size: Float(d.kind.size * d.scale * 1.5 * (pixel ? 1.4 : 1)), kind: d.kind.gpuIndex,
-                              scale: Float(screen.scale), alpha: 1)
+            let modelScale = modelBase * size
+            let up = lift(p, z, floats) * scale
+            let c = snap(CGPoint(x: p.x, y: p.y - up))
+            return VisitorGPU(center: SIMD2(Float(c.x), Float(c.y)), heading: Float(isoWorldHeading(heading)), phase: Float(phase),
+                              size: Float((half + z) * modelScale), kind: kind, scale: Float(scale), alpha: Float(alpha),
+                              zTop: Float(z), modelScale: Float(modelScale))
         }
-        gpu = scenery + gpu
+        // Scenery first, so visitors pass over it; in the isometric view, back to front.
+        var sprites: [(y: Double, gpu: VisitorGPU)] = decorations.map { d in
+            // The phase seeds each piece's shape and colour; only palms and reeds sway over time.
+            let phase = d.kind == .palm || d.kind == .reed
+                ? (pixel ? ((time + d.phase) * 4).rounded(.down) / 4 : time + d.phase)
+                : d.phase
+            let gpu = sprite(at: d.position, heading: d.kind.rotates ? d.rotation : 0, phase: phase,
+                             half: d.kind.size * d.scale * 1.5 * (pixel ? 1.4 : 1), kind: d.kind.gpuIndex,
+                             z: d.kind.isoHeight, floats: false, size: d.scale, alpha: 1)
+            return (Double(d.position.y), gpu)
+        }
+        for v in visitors {
+            // Snap to eight headings, like a sprite.
+            let heading = pixel ? (v.heading / (.pi / 4)).rounded() * (.pi / 4) : v.heading
+            let gpu = sprite(at: v.position, heading: heading, phase: pixel ? (v.phase * 8).rounded(.down) / 8 : v.phase,
+                             half: Double(v.kind.spriteSize) * (pixel ? 1.4 : 1), kind: v.kind.gpuIndex,
+                             z: v.kind.isoHeight, floats: v.kind.floatsOverTrees, size: 1,
+                             alpha: pixel ? (visitorFade >= 0.5 ? 1 : 0) : visitorFade)
+            sprites.append((iso ? Double(v.position.y) : .infinity, gpu))
+        }
+        if iso { sprites.sort { $0.y < $1.y } }
+        var gpu = sprites.map(\.gpu)
         var vu = VisitorUniforms(viewport: SIMD2(Float(pixelSize.width), Float(pixelSize.height)), cellPx: pixelCellPixels,
-                                 nightness: Float(lighting.nightness))
+                                 nightness: Float(lighting.nightness), iso: iso ? 1 : 0)
         enc.setRenderPipelineState(ctx.visitors)
         enc.setVertexBytes(&gpu, length: MemoryLayout<VisitorGPU>.stride * gpu.count, index: 0)
         enc.setVertexBytes(&vu, length: MemoryLayout<VisitorUniforms>.stride, index: 1)

@@ -318,8 +318,8 @@ final class ThemeTests: XCTestCase {
         let themes = try shippedThemes()
         let beach = themes.first { $0.id == "beach" }!
         let meadow = themes.first { $0.id == "meadow" }!
-        XCTAssertEqual(beach.settingsSchema, [.brightness, .visitors, .pixelArt, .pixelSize, .distance, .winding])
-        XCTAssertEqual(meadow.settingsSchema, [.brightness, .visitors, .pixelArt, .pixelSize, .cloudSize, .cloudCover])
+        XCTAssertEqual(beach.settingsSchema, [.brightness, .visitors, .pixelArt, .pixelSize, .height, .distance, .winding])
+        XCTAssertEqual(meadow.settingsSchema, [.brightness, .visitors, .pixelArt, .pixelSize, .height, .cloudSize, .cloudCover])
         XCTAssertEqual(SettingKey.distance.format(85), "85 pt")
         XCTAssertEqual(SettingKey.winding.format(34), "34")
         XCTAssertEqual(SettingKey.cloudCover.format(30), "30%")
@@ -413,5 +413,49 @@ final class VisitorTests: XCTestCase {
                 XCTAssertGreaterThan(field(v.position), VisitorRules.openWater)
             }
         }
+    }
+}
+
+final class IsoTests: XCTestCase {
+    func testProjectionRoundTrips() {
+        let p = CGPoint(x: 120, y: -45)
+        let back = isoToScreen(isoToWorld(p))
+        XCTAssertEqual(back.x, p.x, accuracy: 1e-9)
+        XCTAssertEqual(back.y, p.y, accuracy: 1e-9)
+        XCTAssertEqual(isoWorldHeading(0), -.pi / 4, accuracy: 1e-9)
+    }
+
+    /// Every label corner sits on the flat plate of its island top, for any coast the noise can draw.
+    func testLabelsSitOnIslandTops() throws {
+        let screen = builtIn
+        let rects = iconRects(layout: try layout("running-example-moved"), screen: screen, measure: stubMeasure).map(\.bounds)
+        for generator in [GeneratorKind.shore, .canopy] {
+            let theme = ThemeDefinition(id: "t", name: "T", generator: generator,
+                                        palette: ThemePalette(plate: RGB(hex: "#8E6F45")!, edge: .white, line: .white, near: .white, far: .white, accent: .white, shadow: .white))
+            for pixelArt in [true, false] {
+                var s = ThemeSettings()
+                s.pixelArt = pixelArt
+                s.winding = 100
+                let prm = terrainParams(theme: theme, settings: s, screen: screen, itemCount: rects.count)
+                let scale = Double(screen.scale)
+                let grid = IsoGrid(size: CGSize(width: screen.frame.width, height: screen.frame.height), cell: prm.pixelCell, height: s.height, generator: generator)
+                let world = rects.map { isoShape(TerrainShape(rect: $0), scale: scale, top: grid.heights.top, generator: generator) }
+                let wp = isoParams(prm, tile: grid.tile)
+                for r in rects {
+                    for c in [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.maxX, y: r.maxY)] {
+                        let top = CGPoint(x: c.x, y: c.y + grid.heights.top * scale)
+                        let f = isoGround(top, scale: scale, world: world, params: wp)
+                        XCTAssertLessThanOrEqual(f + prm.windingAmplitude + grid.tile * 0.5.squareRoot(), theme.bands.plate, "\(generator) pixelArt=\(pixelArt)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testHashMatchesShader() {
+        // Same bits as hash21() in Terrain.msl and the web shader.
+        XCTAssertEqual(isoHash21(0, 0), 0)
+        XCTAssertNotEqual(isoHash21(57, 3), isoHash21(58, 3))
+        XCTAssertEqual(isoHash21(-1.5, 2.2), isoHash21(-2, 2))
     }
 }

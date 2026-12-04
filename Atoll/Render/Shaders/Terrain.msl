@@ -129,6 +129,44 @@ kernel void bakeDetail(texture2d<half, access::sample> field [[texture(0)]],
     out.write(half4(half(f + clamp(n, -1.0, 1.0) * u.amp)), gid);
 }
 
+struct IsoBakeUniforms {
+    uint count;
+    float tile;        // world tile edge, points
+    float2 origin;     // world position of tile (0, 0), points
+    float distance;
+    float amp;
+    float k;
+    float corner;
+    float2 seedOffset;
+    uint generator;
+    float pad;
+};
+
+/// Isometric coast field: one texel per world tile, holding the coast distance
+/// at the tile's centre. Shapes arrive in world points.
+kernel void bakeIso(texture2d<float, access::write> out [[texture(0)]],
+                    constant IsoBakeUniforms& u [[buffer(0)]],
+                    device const ShapeGPU* shapes [[buffer(1)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+    float2 p = u.origin + (float2(gid) + 0.5) * u.tile;
+    float d = 4000.0;
+    for (uint i = 0; i < u.count; i++) {
+        ShapeGPU s = shapes[i];
+        float2 h = s.halfSize * s.t;
+        float r = min(u.corner * s.t, min(h.x, h.y));
+        float2 q = abs(p - s.center) - h + r;
+        float box = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+        d = smin(d, box - u.distance * s.t + (1.0 - s.t) * (u.amp + 8.0), u.k);
+    }
+    float2 pt = p + u.seedOffset;
+    float n;
+    if (u.generator == 1) n = 0.7 * snoise(pt / 52.0) + 0.3 * snoise(pt / 26.0);
+    else if (u.generator == 2) n = 0.5 * snoise(pt / 90.0) + 0.5 * snoise(pt / 22.0);
+    else n = 0.65 * snoise(pt / 170.0) + 0.35 * snoise(pt / 62.0);
+    out.write(float4(clamp(d + clamp(n, -1.0, 1.0) * u.amp, -4000.0, 4000.0)), gid);
+}
+
 // ---------------------------------------------------------------- composite
 
 struct CompositeUniforms {
@@ -153,7 +191,15 @@ struct CompositeUniforms {
     float golden;      // sunrise / sunset light, 0...1
     float2 cursor;     // pixels
     float cursorActive;
-    float pad;
+    uint iso;          // 1 draws the isometric view
+    float tile;        // world tile edge, points
+    float top;         // island, cloud or treetop height, points
+    float beach;       // beach step height, points
+    float slab;        // cloud thickness, points
+    float maxH;        // highest point in the scene, points
+    float isoPad;
+    float2 origin;     // world position of tile (0, 0), points
+    float2 tileN;      // grid size, tiles
 };
 
 /// A ring of foam when land rises (+1) or sinks (-1).
@@ -384,9 +430,232 @@ static float3 shadeClearing(thread const Shade& sh, constant CompositeUniforms& 
     return col;
 }
 
+// ---------------------------------------------------------------- isometric
+// Tile columns ray-cast along the 2:1 view. Mirrors web/src/lib/atoll/shaders.ts.
+
+typedef texture2d<float, access::read> Tiles;
+
+static float tileF(Tiles tiles, float2 c, constant CompositeUniforms& u) {
+    if (c.x < 0.0 || c.y < 0.0 || c.x >= u.tileN.x || c.y >= u.tileN.y) return 999.0;
+    return tiles.read(uint2(c)).r;
+}
+
+/// Coast distance between tile centres, for smooth bands.
+static float tileFs(Tiles tiles, float2 w, constant CompositeUniforms& u) {
+    float2 g = (w - u.origin) / u.tile - 0.5;
+    float2 i = floor(g), f = fract(g);
+    return mix(mix(tileF(tiles, i, u), tileF(tiles, i + float2(1.0, 0.0), u), f.x),
+               mix(tileF(tiles, i + float2(0.0, 1.0), u), tileF(tiles, i + float2(1.0, 1.0), u), f.x), f.y);
+}
+
+/// Heights snap to whole pixel-art cells.
+static float qh(float h, constant CompositeUniforms& u) {
+    return u.pixelCell > 0.5 ? max(u.pixelCell, floor(h / u.pixelCell + 0.5) * u.pixelCell) : h;
+}
+
+/// Dune height: rolling crests that rise away from the clearing. Mirrored in Iso.swift.
+static float duneHeight(float2 w, float f, constant CompositeUniforms& u) {
+    float roll = 0.5 + 0.5 * sin(w.x / 41.0 + 1.3) * sin(w.y / 33.0 + 0.7);
+    return u.top * (0.45 + 0.55 * roll) * clamp(f / (3.0 * u.tile), 0.35, 1.0);
+}
+
+/// What stands on a tile, as (bottom, top) heights; top <= bottom is bare
+/// ground. Shore: island, beach step, sea. Canopy: cloud slabs floating over
+/// the ground. Clearing: open ground inside, trees or dunes rising around it.
+static float2 spanOf(float2 c, float f, float wind, constant CompositeUniforms& u) {
+    if (u.generator == 0) return float2(0.0, f <= 0.0 ? u.top : (f <= u.tile * 1.1 ? u.beach : 0.0));
+    float k = max(u.pixelCell, 2.0);
+    if (u.generator == 1) {
+        if (f <= 0.0) {
+            float bump = f > u.bandPlate ? floor(hash21(c + float2(31.0, 7.0)) * 2.99) * k : 0.0;
+            return float2(u.top - u.slab, u.top + bump);
+        }
+        if (u.cloudCover > 0.001 && f > 60.0) {
+            float2 w = u.origin + (c + 0.5) * u.tile + u.seedOffset - float2(wind * 6.0, wind * 2.0);
+            float density = fbm(w / 260.0) * 0.5 + 0.5;
+            if (density > mix(0.92, 0.38, u.cloudCover)) return float2(u.top + 5.0 * k - u.slab * 0.7, u.top + 5.0 * k);
+        }
+        return float2(0.0);
+    }
+    if (f <= 0.0) return float2(0.0);
+    if (u.style == 2) return float2(0.0, qh(duneHeight(u.origin + (c + 0.5) * u.tile, f, u), u));
+    return float2(0.0, qh(u.top * (hash21(c + float2(57.0, 3.0)) > 0.5 ? 1.0 : 0.75), u));
+}
+
+static bool solidAt(Tiles tiles, float2 c, float wind, constant CompositeUniforms& u) {
+    float2 sp = spanOf(c, tileF(tiles, c, u), wind, u);
+    return sp.y > sp.x;
+}
+
+struct IsoHit {
+    float h;     // top of what was hit; 0 for the ground
+    float y;     // height of the hit point
+    float2 c;    // tile
+    int face;    // 0 top, 1 right-facing side (+x), 2 left-facing side (+y)
+    float below; // where a side face ends
+    float f;     // the tile's coast distance
+};
+
+/// Walks the view ray down from the highest thing in the scene. The ground
+/// point under screen point p at height y is W0 + (y, y), so the ray crosses
+/// tiles towards -x, -y as it falls.
+static IsoHit isoCast(Tiles tiles, float2 W0, float wind, constant CompositeUniforms& u) {
+    IsoHit r;
+    float y = u.maxH, prevTop = u.maxH;
+    float2 c = floor((W0 + float2(u.maxH) - u.origin) / u.tile);
+    int face = 0;
+    for (int i = 0; i < 64; i++) {
+        float f = tileF(tiles, c, u);
+        float2 sp = spanOf(c, f, wind, u);
+        float2 lo = u.origin + c * u.tile;
+        float yx = lo.x - W0.x, yy = lo.y - W0.y;
+        float yExit = max(max(yx, yy), 0.0);
+        r.c = c;
+        r.f = f;
+        if (sp.y > sp.x) {
+            if (y <= sp.y && y >= sp.x) { // into the side, or starting on the top
+                r.h = sp.y;
+                r.y = y;
+                r.face = i == 0 ? 0 : face;
+                r.below = sp.x > 0.0 ? sp.x : min(prevTop, sp.y);
+                return r;
+            }
+            if (sp.y < y && sp.y >= yExit) { // onto the top
+                r.h = sp.y;
+                r.y = sp.y;
+                r.face = 0;
+                r.below = sp.y;
+                return r;
+            }
+        }
+        if (yExit <= 0.0) break; // reached the ground in this tile
+        y = yExit;
+        prevTop = sp.y > sp.x ? sp.y : 0.0;
+        if (yx >= yy) { c.x -= 1.0; face = 1; } else { c.y -= 1.0; face = 2; }
+    }
+    r.h = 0.0;
+    r.y = 0.0;
+    r.face = 0;
+    r.below = 0.0;
+    return r;
+}
+
+/// Distance in world points to the nearest raised neighbour across a tile edge.
+static float landEdge(Tiles tiles, float2 c, float2 l, float wind, constant CompositeUniforms& u) {
+    float d = 99.0;
+    if (solidAt(tiles, c + float2(1.0, 0.0), wind, u)) d = min(d, (1.0 - l.x) * u.tile);
+    if (solidAt(tiles, c - float2(1.0, 0.0), wind, u)) d = min(d, l.x * u.tile);
+    if (solidAt(tiles, c + float2(0.0, 1.0), wind, u)) d = min(d, (1.0 - l.y) * u.tile);
+    if (solidAt(tiles, c - float2(0.0, 1.0), wind, u)) d = min(d, l.y * u.tile);
+    return d;
+}
+
+/// A light rim along the top edges that face the viewer, where the next tile is lower.
+static float frontRim(Tiles tiles, IsoHit hit, float2 l, float line, float wind, constant CompositeUniforms& u) {
+    float2 nx = hit.c + float2(1.0, 0.0), ny = hit.c + float2(0.0, 1.0);
+    float fx = spanOf(nx, tileF(tiles, nx, u), wind, u).y < hit.h ? 1.0 : 0.0;
+    float fy = spanOf(ny, tileF(tiles, ny, u), wind, u).y < hit.h ? 1.0 : 0.0;
+    return max(fx * step(1.0 - line / u.tile, l.x), fy * step(1.0 - line / u.tile, l.y));
+}
+
+static float3 isoSide(IsoHit hit, float2 l, thread const Shade& sh, float line, constant CompositeUniforms& u) {
+    bool lit = hit.face == 2;
+    float along = hit.face == 1 ? l.y : l.x;
+    float seam = sh.pixel ? step(along, line / u.tile) : 1.0 - smoothstep(0.0, 1.0 / u.tile, along);
+    if (u.generator == 1) { // cloud: soft, pale, darker underneath
+        float3 body = mix(u.edge.rgb, u.line.rgb, 0.35);
+        float3 c = mix(body, u.shadow.rgb, lit ? 0.1 : 0.28);
+        return mix(c, u.shadow.rgb, step(hit.y - hit.below, line) * 0.18);
+    }
+    if (u.generator == 2) {
+        if (u.style == 2) { // dune flank with wind ripples
+            float3 c = mix(u.far.rgb, u.shadow.rgb, lit ? 0.12 : 0.38);
+            return mix(c, u.near.rgb, step(0.8, fract(hit.y / max(2.0 * line, 3.0) + along * 0.5)) * 0.2);
+        }
+        float3 c = mix(u.far.rgb, u.shadow.rgb, lit ? 0.28 : 0.55);
+        float leaf = step(0.62, hash21(floor(float2(along * u.tile, hit.y) / max(line, 1.5)) + hit.c * 17.0));
+        c = mix(c, u.near.rgb, leaf * 0.28);
+        return mix(c, u.shadow.rgb, step(hit.y - hit.below, line) * 0.3);
+    }
+    bool onTop = hit.f <= 0.0;
+    float3 base = onTop ? u.plate.rgb : u.edge.rgb;
+    float3 c = lit ? mix(base, u.shadow.rgb, 0.22) : mix(base, u.shadow.rgb, 0.5);
+    c = mix(c, u.shadow.rgb, seam * 0.18);
+    float period = max(u.top / 2.0, 3.0 * line);
+    c = mix(c, u.shadow.rgb, step(1.0 - line / period, fract(hit.y / period)) * 0.16 * step(line, hit.h - hit.y));
+    c = mix(c, u.edge.rgb, step(hit.h - hit.y, line) * 0.55);
+    return mix(c, u.shadow.rgb, step(hit.y - hit.below, line) * 0.25);
+}
+
+static float3 isoTop(Tiles tiles, IsoHit hit, float2 l, thread const Shade& sh, float line, float wind, constant CompositeUniforms& u) {
+    float rim = frontRim(tiles, hit, l, line, wind, u);
+    if (u.generator == 1) {
+        float3 c;
+        if (hit.f > 0.0) c = mix(u.edge.rgb, u.line.rgb, 0.7); // a free cloud
+        else if (hit.f <= u.bandPlate) return u.plate.rgb;    // the label plate stays flat
+        else c = mix(u.plate.rgb, u.edge.rgb, q(smoothstep(u.bandPlate, 0.0, hit.f), 2.0, sh));
+        return mix(c, u.line.rgb, rim * 0.5);
+    }
+    if (u.generator == 2) {
+        Shade t = sh;
+        t.s = max(hit.f, 6.0);
+        return mix(shadeClearing(t, u), u.accent.rgb, rim * 0.18);
+    }
+    bool onTop = hit.f <= 0.0;
+    if (onTop && hit.f <= u.bandPlate) return u.plate.rgb;
+    float3 c = onTop ? mix(u.plate.rgb, u.edge.rgb, q(smoothstep(u.bandPlate, 0.0, hit.f), 2.0, sh)) : mix(u.edge.rgb, u.line.rgb, 0.12);
+    return mix(c, u.line.rgb, rim * 0.35);
+}
+
+static float3 isoGround(Tiles tiles, IsoHit hit, float2 l, float2 w, thread const Shade& sh, float wind, constant CompositeUniforms& u) {
+    float edge = landEdge(tiles, hit.c, l, wind, u);
+    if (u.generator == 1) {
+        float2 pt = sh.pt;
+        float m = fbm(pt / 160.0) * 0.5 + 0.5;
+        float3 g = mix(u.near.rgb, u.far.rgb, q(m, 3.0, sh));
+        float gust = snoise(float2(pt.x - sh.t * 40.0, pt.y * 1.6 - sh.t * 8.0) / 220.0);
+        g = mix(g, u.accent.rgb, q(smoothstep(0.55, 0.9, gust), 2.0, sh) * 0.22);
+        // Noon shadow: straight under each cloud, so the gap shows how high it floats.
+        float2 sp = spanOf(hit.c, hit.f, wind, u);
+        return mix(g, u.shadow.rgb, (sp.y > sp.x ? 1.0 : 0.0) * 0.32);
+    }
+    if (u.generator == 2) {
+        float3 c = mix(u.plate.rgb, u.shadow.rgb, q(smoothstep(-22.0, 0.0, hit.f), 3.0, sh) * 0.45);
+        return mix(c, u.shadow.rgb, edgeMask(edge, u.tile * 0.5, 4.0, sh) * 0.25);
+    }
+    float fs = tileFs(tiles, w, u);
+    Shade ws = sh;
+    ws.s = max(fs, u.bandLine + 3.5);
+    float3 c = shadeShore(ws, u);
+    float breathe = 0.7 + 0.3 * sin(sh.t * 1.1 + snoise(sh.pt / 80.0) * 2.5);
+    c = mix(c, u.shadow.rgb, edgeMask(edge, u.bandLine * 1.6, 3.0, sh) * 0.12);
+    return mix(c, u.line.rgb, edgeMask(edge, u.bandLine * 0.45 * breathe, 1.0, sh));
+}
+
+static float3 shadeIso(Tiles tiles, thread Shade& sh, float2 spx, constant CompositeUniforms& u) {
+    float wind = sh.t;
+    float2 p = spx / u.scale;
+    float2 W0 = float2(p.y + p.x * 0.5, p.y - p.x * 0.5);
+    IsoHit hit = isoCast(tiles, W0, wind, u);
+    float2 w = W0 + float2(hit.y);
+    float2 l = (w - u.origin) / u.tile - hit.c;
+    sh.pt = w + u.seedOffset;
+    float line = max(u.pixelCell, 1.25);
+    float3 c;
+    if (hit.face != 0) c = isoSide(hit, l, sh, line, u);
+    else if (hit.h > 0.0) c = isoTop(tiles, hit, l, sh, line, wind, u);
+    else c = isoGround(tiles, hit, l, w, sh, wind, u);
+    // Ripples and fireflies: only on bare ground or water, by coast distance.
+    bool bare = hit.face == 0 && hit.h <= 0.0;
+    sh.s = bare ? (u.generator == 0 ? max(tileFs(tiles, w, u), 0.5) : hit.f) : -1.0;
+    if (u.generator != 0) c = fireflies(c, sh, spx, u);
+    return c;
+}
+
 fragment float4 compositeFragment(FullscreenOut in [[stage_in]],
                                   texture2d<half, access::read> detail [[texture(0)]],
                                   texture2d<float, access::sample> overlay [[texture(1)]],
+                                  texture2d<float, access::read> tiles [[texture(2)]],
                                   constant CompositeUniforms& u [[buffer(0)]],
                                   constant RippleGPU* ripples [[buffer(1)]]) {
     float2 px = in.position.xy;
@@ -403,7 +672,9 @@ fragment float4 compositeFragment(FullscreenOut in [[stage_in]],
     sh.dither = sh.pixel ? bayer4(cell) : 0.5;
 
     float3 c;
-    if (u.generator == 1) {
+    if (u.iso == 1) {
+        c = shadeIso(tiles, sh, spx, u);
+    } else if (u.generator == 1) {
         float sShadow = sampleS(detail, spx - float2(14.0, 18.0) * u.scale);
         c = fireflies(shadeCanopy(sh, sShadow, u), sh, spx, u);
     } else if (u.generator == 2) {
@@ -444,12 +715,16 @@ struct VisitorGPU {
     uint kind;      // VisitorKind order
     float scale;
     float alpha;
+    float zTop;       // isometric model height, points; 0 draws flat
+    float modelScale; // isometric model points per point
 };
 
 struct VisitorUniforms {
     float2 viewport;
     float cellPx;    // pixel-art cell in pixels; 0 when smooth
     float nightness; // sprites dim at night
+    uint iso;        // 1 draws isometric models
+    float pad;
 };
 
 struct VisitorOut {
@@ -460,6 +735,8 @@ struct VisitorOut {
     float phase [[flat]];
     uint kind [[flat]];
     float alpha [[flat]];
+    float zTop [[flat]];
+    float modelScale [[flat]];
 };
 
 vertex VisitorOut visitorVertex(uint vid [[vertex_id]],
@@ -477,6 +754,8 @@ vertex VisitorOut visitorVertex(uint vid [[vertex_id]],
     o.phase = v.phase;
     o.kind = v.kind;
     o.alpha = v.alpha;
+    o.zTop = v.zTop;
+    o.modelScale = v.modelScale;
     return o;
 }
 
@@ -496,6 +775,408 @@ static float4 over(float4 dst, float3 color, float d, bool pixel) {
     return float4(mix(dst.rgb, color, a), max(dst.a, a));
 }
 
+// ---------------------------------------------------------------- isometric models
+// Ported from web/src/lib/atoll/shaders.ts. m is model space in points: x forward, y to the
+// side, z up. Each returns a colour with a = 1 where the model is solid.
+
+static bool ell(float3 q, float3 r) { return length(q / r) <= 1.0; }
+static bool ell2(float2 q, float2 r) { return length(q / r) <= 1.0; }
+static float4 solid(float3 c) { return float4(c, 1.0); }
+constant float4 NONE = float4(0.0);
+
+static float4 mKayak(float3 m, float ph) {
+  float a = sin(ph * 3.2) * 0.9;
+  float2 dir = float2(sin(a), cos(a));
+  float2 q = m.xy - float2(-0.5, 0.0);
+  float t = dot(q, dir), side = abs(dot(q, float2(-dir.y, dir.x)));
+  float zp = 6.8 + t * 0.22;
+  if (abs(t) < 9.5 && abs(m.z - zp) < 0.6) {
+    if (abs(t) > 6.5 && side < 1.6) return solid(float3(0.98, 0.86, 0.38));
+    if (side < 0.5) return solid(float3(0.32, 0.32, 0.35));
+  }
+  if (length(float3(m.xy - float2(-0.3, 0.0), m.z - 9.6)) <= 1.8) return solid(float3(0.95, 0.78, 0.62));
+  if (m.z > 2.6 && m.z <= 8.0 && length(q) <= 2.4 - 0.1 * (m.z - 2.6)) return solid(float3(0.14, 0.18, 0.28));
+  if (m.z <= 2.6 && ell2(m.xy, float2(13.0, 3.4 * (0.6 + 0.4 * m.z / 2.6)))) return solid(float3(0.95, 0.38, 0.2));
+  if (m.z <= 3.2 && ell2(m.xy, float2(12.0, 3.0)) && !ell2(q, float2(3.6, 2.3))) return solid(float3(0.8, 0.3, 0.15));
+  return NONE;
+}
+
+static float4 mSailboat(float3 m, float ph) {
+  float sway = sin(ph * 0.8) * 0.12;
+  float y = m.y - sway * (m.z - 3.0);
+  if (m.z >= 21.5 && m.z <= 23.5 && m.x > 1.5 && m.x < 4.5 && abs(y) < 0.5) return solid(float3(0.9, 0.3, 0.3));
+  if (m.z >= 3.0 && m.z <= 24.0 && length(float2(m.x - 1.5, y)) < 0.6) return solid(float3(0.3, 0.24, 0.2));
+  if (abs(y) < 0.7 && m.x > -7.0 && m.x < 1.0 && m.z >= 4.5 && m.z <= 4.5 + 18.5 * (m.x + 7.0) / 8.0)
+    return solid(float3(0.98, 0.97, 0.93));
+  if (m.z <= 3.0 && ell2(m.xy, float2(11.0, 3.6 * (0.55 + 0.45 * m.z / 3.0)))) return solid(float3(0.55, 0.32, 0.2));
+  if (m.z <= 3.6 && ell2(m.xy, float2(10.4, 3.2))) return solid(float3(0.78, 0.6, 0.4));
+  return NONE;
+}
+
+static float4 mDuck(float3 m, float ph) {
+  m.z -= sin(ph * 2.0) * 0.3;
+  if (ell(m - float3(8.3, 0.0, 5.6), float3(1.7, 0.9, 0.6))) return solid(float3(0.95, 0.65, 0.2));
+  if (length(m - float3(5.5, 0.0, 6.0)) <= 2.6) return solid(float3(0.15, 0.45, 0.25));
+  float3 a = float3(4.0, 0.0, 3.0), b = float3(5.5, 0.0, 5.5);
+  float3 pa = m - a, ba = b - a;
+  if (length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)) <= 1.3) return solid(float3(0.15, 0.45, 0.25));
+  if (ell(m - float3(0.0, 0.0, 1.8), float3(7.0, 4.5, 3.0))) return solid(abs(m.y) > 2.6 && m.z > 2.2 ? float3(0.62, 0.5, 0.38) : float3(0.55, 0.42, 0.3));
+  return NONE;
+}
+
+static float4 mSeal(float3 m, float ph) {
+  m.z -= sin(ph * 1.6) * 0.4;
+  float3 dark = float3(0.08, 0.08, 0.1);
+  if (length(m - float3(11.6, 0.0, 3.9)) <= 0.6) return solid(dark);
+  if (length(m - float3(10.6, 1.3, 4.7)) <= 0.6 || length(m - float3(10.6, -1.3, 4.7)) <= 0.6) return solid(dark);
+  if (length(m - float3(8.5, 0.0, 3.8)) <= 3.2) return solid(float3(0.5, 0.52, 0.56));
+  if (ell(m - float3(0.0, 0.0, 1.4), float3(9.5, 4.4, 3.0))) return solid(float3(0.42, 0.44, 0.48));
+  if (m.z <= 1.1 && (ell2(m.xy - float2(-2.0, 5.2), float2(3.0, 1.3)) || ell2(m.xy - float2(-2.0, -5.2), float2(3.0, 1.3))
+      || ell2(m.xy - float2(-10.5, 0.0), float2(2.0, 2.8)))) return solid(float3(0.36, 0.38, 0.42));
+  return NONE;
+}
+
+static float4 mKoi(float3 m, float ph) {
+  if (m.z > 1.6) return NONE;
+  float swish = sin(ph * 6.0) * 2.5;
+  float2 tail = m.xy - float2(-9.0, swish * 0.6);
+  if (m.z < 0.8 && max(abs(tail.y) - (tail.x + 4.0) * 0.8, max(tail.x, -tail.x - 4.0)) <= 0.0) return solid(float3(0.97, 0.45, 0.18));
+  float2 b = m.xy - float2(0.0, swish * 0.15);
+  if (!ell2(b, float2(8.0, 2.8 * (1.0 - 0.3 * m.z)))) return NONE;
+  if (length(m.xy - float2(1.5, 0.6)) < 1.5 || length(m.xy - float2(-3.5, -0.8)) < 1.1) return solid(float3(0.99, 0.97, 0.93));
+  return solid(float3(0.97, 0.52, 0.2));
+}
+
+static float4 mTurtle(float3 m, float ph) {
+  float paddle = sin(ph * 2.4) * 1.5;
+  float3 skin = float3(0.45, 0.6, 0.38);
+  if (length(m - float3(8.2, 0.0, 1.4)) <= 2.3) return solid(skin);
+  if (ell(m - float3(0.0, 0.0, 0.3), float3(7.0, 5.8, 3.6)))
+    return solid(m.z > 2.6 && fract((m.x + 7.0) / 4.6) > 0.12 && fract((m.y + 5.8) / 3.9) > 0.12 ? float3(0.36, 0.52, 0.3) : float3(0.28, 0.42, 0.24));
+  if (m.z <= 0.9 && (ell2(m.xy - float2(4.0 + paddle * 0.3, 6.5), float2(3.0, 1.4)) || ell2(m.xy - float2(4.0 + paddle * 0.3, -6.5), float2(3.0, 1.4))
+      || ell2(m.xy - float2(-5.0 - paddle * 0.3, 4.8), float2(2.0, 1.1)) || ell2(m.xy - float2(-5.0 - paddle * 0.3, -4.8), float2(2.0, 1.1))))
+    return solid(skin);
+  return NONE;
+}
+
+static float4 mRock(float3 m, float ph) {
+  float a = atan2(m.y, m.x);
+  float r = 7.0 + 1.3 * sin(a * 3.0 + ph) + 0.8 * sin(a * 5.0 + ph * 2.0);
+  float zH = 6.0 + 2.0 * fract(ph * 0.37);
+  float k = m.z / zH;
+  if (k > 1.0 || length(m.xy) > r * sqrt(max(0.0, 1.0 - k * k))) return NONE;
+  return solid(mix(float3(0.46, 0.46, 0.44), float3(0.64, 0.63, 0.6), step(0.75, k)));
+}
+
+static float4 mPalm(float3 m, float ph) {
+  float sway = sin(ph * 1.1) * 0.12;
+  float3 top = float3(4.9, 0.0, 18.5);
+  float2 q = m.xy - top.xy;
+  for (int i = 0; i < 6; i++) {
+    float a = float(i) * 1.047 + sway;
+    float2 dir = float2(cos(a), sin(a));
+    float t = dot(q, dir), side = abs(dot(q, float2(-dir.y, dir.x)));
+    if (t < 0.0 || t > 11.0) continue;
+    float zf = top.z + 1.2 - 0.055 * t * t;
+    if (abs(m.z - zf) < 0.8 && side < 0.4 + 2.2 * sin(3.1416 * t / 11.0))
+      return solid(side < 0.45 ? float3(0.3, 0.6, 0.3) : float3(0.2, 0.5, 0.25));
+  }
+  if (length(m - top - float3(0.7, 0.7, -1.2)) < 1.0 || length(m - top - float3(-0.6, 0.8, -1.4)) < 1.0
+      || length(m - top - float3(0.2, -0.9, -1.3)) < 1.0) return solid(float3(0.4, 0.28, 0.15));
+  if (m.z <= 18.5 && length(m.xy - float2(0.0145 * m.z * m.z, 0.0)) <= 1.7 - m.z * 0.03)
+    return solid(fract(m.z / 2.0) < 0.25 ? float3(0.42, 0.3, 0.17) : float3(0.55, 0.4, 0.23));
+  return NONE;
+}
+
+static float4 mIceberg(float3 m, float ph) {
+  float a = atan2(m.y, m.x);
+  float r = 11.0 + 2.0 * sin(a * 4.0 + ph) + 1.2 * sin(a * 7.0 + ph * 3.0);
+  if (m.z > 11.0 || length(m.xy) > r * (1.0 - 0.2 * floor(m.z / 3.0))) return NONE;
+  return solid(fract(m.z / 3.0) < 0.2 ? float3(0.78, 0.9, 0.97) : float3(0.92, 0.97, 1.0));
+}
+
+static float4 mCoral(float3 m, float ph) {
+  for (int i = 0; i < 5; i++) {
+    float fi = float(i);
+    float2 o = float2(cos(fi * 1.3 + ph), sin(fi * 2.1 + ph)) * 4.5;
+    float zi = 2.0 + 3.0 * fract(fi * 0.37 + ph * 0.1);
+    if (m.z <= zi && length(m.xy - o) < (3.0 - fi * 0.3) * (1.0 - 0.35 * m.z / zi))
+      return solid(fract(ph * 0.21 + fi * 0.37) > 0.5 ? float3(0.98, 0.5, 0.45) : float3(0.98, 0.7, 0.35));
+  }
+  return NONE;
+}
+
+static float4 mLily(float3 m, float ph) {
+  if (fract(ph * 0.37) > 0.5) {
+    float3 f = m - float3(-1.5, -1.0, 0.6);
+    if (f.z >= 0.0 && f.z <= 1.0 && length(f.xy) < 0.8) return solid(float3(0.99, 0.9, 0.5));
+    if (f.z >= 0.0 && f.z <= 2.4 && length(f.xy) < 2.2 * (1.0 - f.z / 3.0) && length(f.xy) > 0.6) return solid(float3(0.98, 0.72, 0.84));
+  }
+  float a = atan2(m.y, m.x);
+  if (m.z <= 0.6 && length(m.xy) < 7.0 && abs(a - 0.4) > 0.28)
+    return solid(length(m.xy) < 4.5 ? float3(0.36, 0.63, 0.34) : float3(0.3, 0.55, 0.3));
+  return NONE;
+}
+
+static float4 mReeds(float3 m, float ph) {
+  for (int i = 0; i < 4; i++) {
+    float fi = float(i);
+    float h = 12.0 - fi * 1.4;
+    if (m.z > h) continue;
+    float2 base = float2(-4.5 + fi * 3.0, (fmod(fi, 2.0) * 2.0 - 1.0) * 1.5);
+    float2 c = base + float2(sin(ph * 1.3 + fi) * 1.2 * m.z / h, 0.0);
+    float d = length(m.xy - c);
+    if (m.z > h - 3.0 && d < 1.0) return solid(float3(0.45, 0.3, 0.18));
+    if (d < 0.5) return solid(float3(0.35, 0.52, 0.28));
+  }
+  return NONE;
+}
+
+static float sdSeg3(float3 p, float3 a, float3 b) {
+  float3 pa = p - a, ba = b - a;
+  return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0));
+}
+
+static float4 mKiteFlier(float3 m, float ph) {
+  float3 kite = float3(-22.0, -10.0, 30.0) + float3(sin(ph * 0.9), 0.0, cos(ph * 1.3)) * 2.0;
+  float3 q = m - kite;
+  // The kite faces the flier: a diamond standing in the x-z plane.
+  if (abs(q.y) < 0.7 && abs(q.x) / 6.0 + abs(q.z) / 9.0 <= 1.0) return solid(q.z > 0.0 ? float3(0.95, 0.3, 0.35) : float3(0.98, 0.8, 0.25));
+  for (int i = 1; i <= 3; i++) {
+    float fi = float(i);
+    if (length(q - float3(sin(ph * 2.0 + fi) * 1.5, 0.0, -9.0 - fi * 2.6)) < 0.9) return solid(float3(0.9, 0.3, 0.35));
+  }
+  if (sdSeg3(m, float3(1.0, -1.2, 7.5), kite) < 0.3) return solid(float3(0.15));
+  if (length(m - float3(0.0, 0.0, 10.6)) <= 1.7) return solid(float3(0.95, 0.8, 0.65));
+  if (m.z > 4.0 && m.z <= 9.0 && length(m.xy) <= 1.9) return solid(float3(0.2, 0.25, 0.4));
+  if (sdSeg3(m, float3(0.3, -1.6, 8.2), float3(1.0, -1.2, 7.5) + float3(0.0, 0.0, 0.0)) < 0.6) return solid(float3(0.2, 0.25, 0.4));
+  float stride = sin(ph * 6.0) * 0.8;
+  if (m.z <= 4.0 && (length(m.xy - float2(stride, 0.9)) <= 0.7 || length(m.xy - float2(-stride, -0.9)) <= 0.7)) return solid(float3(0.3, 0.28, 0.25));
+  return NONE;
+}
+
+static float2 birdAt(int i, float ph) {
+  float fi = float(i);
+  return float2(-fi * 9.0, i == 1 ? 7.0 : (i == 2 ? -7.0 : 0.0)) + float2(0.0, sin(ph * 0.7 + fi) * 0.8);
+}
+
+static float4 mBirds(float3 m, float ph) {
+  for (int i = 0; i < 3; i++) {
+    float fi = float(i);
+    float3 q = m - float3(birdAt(i, ph), 30.0 + fi * 1.5);
+    if (ell(q, float3(2.4, 0.9, 0.8))) return solid(float3(0.2, 0.22, 0.3));
+    float flap = sin(ph * 7.0 + fi);
+    float span = abs(q.y);
+    if (span < 5.5 && abs(q.z - flap * span * 0.45) < 0.55 && abs(q.x + span * 0.25) < 1.5 * (1.0 - span / 6.5))
+      return solid(float3(0.15, 0.18, 0.25));
+  }
+  return NONE;
+}
+
+static float4 mButterflies(float3 m, float ph) {
+  for (int i = 0; i < 2; i++) {
+    float fi = float(i);
+    float3 o = float3(fi * -12.0 + sin(ph * 2.0 + fi) * 2.0, fi * 7.0 + cos(ph * 1.7) * 2.0, 8.0 + fi * 2.0 + sin(ph * 3.0 + fi) * 1.2);
+    float3 q = m - o;
+    if (ell(q, float3(2.4, 0.5, 0.5))) return solid(float3(0.15, 0.12, 0.1));
+    float a = (0.25 + 0.75 * abs(sin(ph * 9.0 + fi * 1.3))) * 1.4; // wing lift
+    for (int s = -1; s <= 1; s += 2) {
+      float sy = float(s);
+      float r = q.y * sy * cos(a) + q.z * sin(a);
+      float off = -q.y * sy * sin(a) + q.z * cos(a);
+      if (r > 0.0 && abs(off) < 0.5 && ell2(float2(q.x, r - 2.8), float2(2.6, 2.8)))
+        return solid(i == 0 ? float3(0.99, 0.82, 0.25) : float3(0.45, 0.7, 0.98));
+    }
+  }
+  return NONE;
+}
+
+static float3 driftAt(int i, float ph) {
+  float fi = float(i);
+  return float3(sin(ph * 0.6 + fi * 2.4) * 14.0, cos(ph * 0.45 + fi * 1.7) * 12.0, 10.0 + 6.0 * sin(ph * 0.7 + fi * 1.9));
+}
+
+/** Leaves and petals tumbling on the wind, high over the trees. */
+static float4 mDrift(float3 m, float ph, bool petals) {
+  for (int i = 0; i < 5; i++) {
+    float fi = float(i);
+    if (!petals && i == 4) break;
+    float3 o = driftAt(i, ph);
+    float3 q = m - o;
+    float spin = ph * (0.8 + fi * 0.35);
+    float2 r = float2(q.x * cos(spin) - q.y * sin(spin), q.x * sin(spin) + q.y * cos(spin));
+    float tilt = q.z - r.x * 0.35 * sin(spin * 1.3);
+    float2 size = petals ? float2(3.8, 2.4) : float2(4.4, 2.4);
+    if (abs(tilt) < 0.6 && ell2(r, size)) {
+      // A darker rim keeps them readable over canopy of the same hue.
+      float rim = ell2(r, size - 1.1) ? 1.0 : 0.62;
+      if (petals) return solid(mix(float3(0.72, 0.3, 0.48), float3(1.0, 0.92, 0.95), rim > 0.9 ? 1.0 : 0.0));
+      float3 leaf = fi < 1.0 ? float3(0.93, 0.52, 0.16) : (fi < 2.0 ? float3(0.82, 0.25, 0.12) : (fi < 3.0 ? float3(0.96, 0.76, 0.26) : float3(0.7, 0.36, 0.14)));
+      return solid(leaf * rim);
+    }
+  }
+  return NONE;
+}
+
+static float4 mTumbleweed(float3 m, float ph) {
+  float3 q = m - float3(0.0, 0.0, 5.0 + abs(sin(ph * 3.0)) * 1.5);
+  float a = ph * 3.0;
+  q = float3(q.x * cos(a) + q.z * sin(a), q.y, -q.x * sin(a) + q.z * cos(a)); // rolls forward
+  float r = length(q);
+  if (r > 5.6) return NONE;
+  float3 n = q / max(r, 0.001);
+  float twigs = max(step(0.86, abs(sin(n.x * 9.0 + n.y * 5.0))), step(0.86, abs(sin(n.y * 8.0 - n.z * 6.0))));
+  if (abs(r - 5.0) < 0.7 && twigs > 0.5) return solid(float3(0.62, 0.45, 0.25));
+  if (r < 3.2 && step(0.9, abs(sin(n.z * 7.0 + n.x * 4.0))) > 0.5) return solid(float3(0.5, 0.36, 0.2));
+  return NONE;
+}
+
+static float4 mCat(float3 m, float ph, float night) {
+  float3 fur = float3(0.91, 0.58, 0.29), stripe = float3(0.74, 0.40, 0.17), paw = float3(0.98, 0.94, 0.88);
+  float gait = sin(ph * 8.0);
+  float swish = sin(ph * 2.2) * 3.0;
+  float3 hd = float3(8.6, 0.0, 8.2 + sin(ph * 4.0) * 0.2);
+  float glow = smoothstep(0.35, 0.85, night);
+  float3 eye = mix(float3(0.2, 0.25, 0.12), float3(0.8, 1.0, 0.45) / (1.0 - 0.4 * night), glow);
+  if (length(m - hd - float3(3.1, 1.3, 0.6)) < 0.7 || length(m - hd - float3(3.1, -1.3, 0.6)) < 0.7) return solid(eye);
+  if (length(m - hd - float3(3.6, 0.0, -0.4)) < 0.5) return solid(float3(0.93, 0.55, 0.6));
+  for (int s = -1; s <= 1; s += 2) { // ears
+    float3 e = m - hd - float3(0.4, float(s) * 1.9, 2.6);
+    if (e.z >= 0.0 && e.z < 2.4 && length(e.xy) < 1.2 * (1.0 - e.z / 2.4)) return solid(fur);
+  }
+  if (length(m - hd) <= 3.4) return solid(m.z > hd.z + 2.2 ? stripe : fur);
+  float3 t0 = float3(-6.5, 0.0, 6.0), t1 = float3(-11.0, swish * 0.5, 9.5), t2 = float3(-12.5, swish, 13.5);
+  float tail = min(sdSeg3(m, t0, t1), sdSeg3(m, t1, t2));
+  if (tail < 1.1) return solid(length(m - t2) < 2.0 ? stripe : fur);
+  float3 b = m - float3(0.0, 0.0, 5.6);
+  if (ell(b, float3(7.5, 3.9, 2.9))) return solid(sin(m.x * 1.5 + 1.0) > 0.45 && b.z > 0.0 ? stripe : fur);
+  for (int i = 0; i < 4; i++) {
+    float sx = i < 2 ? 4.5 : -4.0, sy = (i % 2 == 0) ? 2.4 : -2.4;
+    float step0 = (i == 0 || i == 3) ? gait : -gait;
+    float2 foot = float2(sx + step0 * 1.2, sy);
+    if (m.z <= 4.5 && length(m.xy - foot) <= 1.15) return solid(m.z < 1.2 ? paw : fur);
+  }
+  return NONE;
+}
+
+static float4 mFlower(float3 m, float ph) {
+  float f = fract(ph * 0.31);
+  float3 col = f > 0.66 ? float3(0.99, 0.95, 0.95) : (f > 0.33 ? float3(0.99, 0.84, 0.3) : float3(0.97, 0.6, 0.75));
+  float3 head = float3(0.0, 0.0, 6.0);
+  if (length(m - head) < 1.1) return solid(float3(0.95, 0.72, 0.2));
+  for (int i = 0; i < 5; i++) {
+    float a = float(i) * 1.2566 + ph;
+    if (length(m - head - float3(cos(a) * 2.2, sin(a) * 2.2, 0.3)) < 1.5) return solid(col);
+  }
+  if (m.z < 6.0 && length(m.xy) < 0.4) return solid(float3(0.3, 0.55, 0.3));
+  if (abs(m.z - 2.5 - m.x * 0.3) < 0.4 && ell2(m.xy - float2(1.8, 0.0), float2(1.9, 0.8))) return solid(float3(0.35, 0.6, 0.32));
+  return NONE;
+}
+
+static float4 mCactus(float3 m, float ph) {
+  float a = atan2(m.y, m.x);
+  float3 dark = float3(0.24, 0.46, 0.26), light = float3(0.33, 0.58, 0.33);
+  float3 rib = step(0.5, 0.5 + 0.5 * cos(a * 8.0)) > 0.5 ? light : dark;
+  if (length(m - float3(0.0, 0.0, 16.4)) < 0.9) return solid(float3(0.97, 0.55, 0.62));
+  if (length(m - float3(0.0, 0.0, 14.0)) < 2.4 || (m.z < 14.0 && length(m.xy) < 2.4)) return solid(rib);
+  // Arms: out to the side, then up.
+  if (sdSeg3(m, float3(0.0, 1.5, 6.0), float3(0.0, 5.0, 6.0)) < 1.3 || sdSeg3(m, float3(0.0, 5.0, 6.0), float3(0.0, 5.0, 10.5)) < 1.3) return solid(light);
+  if (sdSeg3(m, float3(0.0, -1.5, 8.0), float3(0.0, -4.6, 8.0)) < 1.2 || sdSeg3(m, float3(0.0, -4.6, 8.0), float3(0.0, -4.6, 12.0)) < 1.2) return solid(dark);
+  return NONE;
+}
+
+static float4 mYarn(float3 m, float ph) {
+  float pick = fract(ph * 0.29);
+  float3 col = pick > 0.66 ? float3(0.93, 0.45, 0.55) : (pick > 0.33 ? float3(0.30, 0.68, 0.70) : float3(0.95, 0.73, 0.27));
+  float3 q = m - float3(0.0, 0.0, 4.8);
+  if (length(q) > 5.0) return NONE;
+  float3 n = normalize(q + 0.001);
+  float wind = min(abs(sin(dot(n, float3(0.8, 0.5, 0.3)) * 9.0)), abs(sin(dot(n, float3(-0.3, 0.7, 0.6)) * 8.0)));
+  return solid(wind < 0.25 ? col * 0.72 : col);
+}
+
+/** A model by sprite index, or a = -1 when it has no isometric model. */
+static float4 isoModel(int kind, float3 m, float ph, float night) {
+  if (kind == 0) return mKayak(m, ph);
+  if (kind == 1) return mKiteFlier(m, ph);
+  if (kind == 2) return mDuck(m, ph);
+  if (kind == 3) return mBirds(m, ph);
+  if (kind == 4) return mSailboat(m, ph);
+  if (kind == 5) return mDrift(m, ph, true);
+  if (kind == 6) return mSeal(m, ph);
+  if (kind == 7) return mKoi(m, ph);
+  if (kind == 8) return mButterflies(m, ph);
+  if (kind == 9) return mDrift(m, ph, false);
+  if (kind == 10) return mTumbleweed(m, ph);
+  if (kind == 11) return mTurtle(m, ph);
+  if (kind == 12) return mCat(m, ph, night);
+  if (kind == 16) return mRock(m, ph);
+  if (kind == 17) return mLily(m, ph);
+  if (kind == 18) return mIceberg(m, ph);
+  if (kind == 19) return mCoral(m, ph);
+  if (kind == 20) return mFlower(m, ph);
+  if (kind == 21) return mCactus(m, ph);
+  if (kind == 22) return mPalm(m, ph);
+  if (kind == 23) return mReeds(m, ph);
+  if (kind == 24) return mYarn(m, ph);
+  if (kind == 25) return NONE; // paw prints are only marks on the ground
+  return float4(0.0, 0.0, 0.0, -1.0);
+}
+
+/** On the ground under a model: wakes, foam rings, shade. */
+static float4 isoGroundMark(int kind, float2 m, float ph) {
+  bool boat = kind == 0 || kind == 2 || kind == 4 || kind == 6;
+  if (boat && m.x < -8.0 && m.x > -34.0 && abs(m.y) < 1.2 + (-8.0 - m.x) * 0.12) return float4(float3(1.0), 0.3);
+  if ((kind == 16 || kind == 18) && length(m) < 13.0) {
+    float a = atan2(m.y, m.x);
+    float r = kind == 16 ? 7.0 + 1.3 * sin(a * 3.0) : 11.0 + 2.0 * sin(a * 4.0);
+    if (length(m) < r + 2.0) return float4(float3(1.0), 0.45);
+  }
+  if (kind == 22 && length(m - float2(9.0, 3.0)) < 8.0) return float4(float3(0.0), 0.16);
+  if (kind == 3) {
+    for (int i = 0; i < 3; i++) if (ell2(m - birdAt(i, ph) - float2(8.0, 8.0), float2(3.0, 2.0))) return float4(float3(0.0), 0.12);
+  }
+  if (kind == 1 && ell2(m - float2(-12.0, 0.0), float2(5.0, 2.5))) return float4(float3(0.0), 0.12);
+  if (kind == 9 || kind == 5) { // shadows on the treetops below
+    for (int i = 0; i < 5; i++) if (length(m - driftAt(i, ph).xy) < 2.4) return float4(float3(0.0), 0.28);
+  }
+  if ((kind == 10 || kind == 24 || kind == 12 || kind == 21 || kind == 20) && ell2(m - float2(1.5, 1.5), float2(kind == 12 ? 8.0 : 5.0, kind == 12 ? 4.5 : 4.0)))
+    return float4(float3(0.0), 0.2);
+  if (kind == 25) {
+    float d = 10.0;
+    for (int i = 0; i < 4; i++) {
+      float2 q = m - float2(-8.0 + float(i) * 5.5, (i % 2 == 0) ? 2.4 : -2.4);
+      d = min(d, min(length(q / float2(1.3, 1.5)) - 1.0, min(length(q - float2(1.9, 0.0)) - 0.55, min(length(q - float2(1.6, 1.25)), length(q - float2(1.6, -1.25))) - 0.5)));
+    }
+    if (d <= 0.0) return float4(float3(0.25, 0.17, 0.12), 0.38);
+  }
+  return float4(0.0);
+}
+
+/// Stacked slices: walks down from the model's top; the first solid slice is seen.
+static float4 isoSprite(VisitorOut in, float2 px, bool pixel, float night) {
+    int kind = int(in.kind);
+    float ph = in.phase;
+    float2 d = (px - in.center) / in.scale / in.modelScale;
+    float ch = cos(in.heading), sn = sin(in.heading);
+    for (int k = 0; k < 80; k++) {
+        float z = in.zTop - float(k) * 0.5;
+        if (z < 0.0) break;
+        float2 g = d + float2(0.0, z);
+        float2 wl = float2(g.y + g.x * 0.5, g.y - g.x * 0.5);
+        float2 m = float2(wl.x * ch + wl.y * sn, -wl.x * sn + wl.y * ch);
+        float4 hit = isoModel(kind, float3(m, z), ph, night);
+        if (hit.a <= 0.0) continue;
+        bool cap = isoModel(kind, float3(m, z + 0.75), ph, night).a <= 0.0;
+        float side = clamp((wl.y - wl.x) / (length(wl) + 0.001), -1.0, 1.0);
+        float shade = cap ? 1.08 : 0.8 + 0.14 * side;
+        return float4(hit.rgb * shade * (0.85 + 0.15 * z / max(in.zTop, 1.0)), 1.0);
+    }
+    float2 wl = float2(d.y + d.x * 0.5, d.y - d.x * 0.5);
+    float4 mark = isoGroundMark(kind, float2(wl.x * ch + wl.y * sn, -wl.x * sn + wl.y * ch), ph);
+    return float4(mark.rgb, pixel ? step(0.01, mark.a) * mark.a : mark.a);
+}
+
 fragment float4 visitorFragment(VisitorOut in [[stage_in]], constant VisitorUniforms& vu [[buffer(1)]]) {
     bool pixel = vu.cellPx >= 1.5;
     // Pixel art: sample at the centre of the screen-space cell, so sprites
@@ -510,6 +1191,11 @@ fragment float4 visitorFragment(VisitorOut in [[stage_in]], constant VisitorUnif
 
     float4 c = float4(0.0);
     float ph = in.phase;
+    if (vu.iso == 1 && in.zTop > 0.0) {
+        c = isoSprite(in, px, pixel, vu.nightness);
+        float light = 1.0 - 0.4 * vu.nightness;
+        return float4(c.rgb * light * c.a * in.alpha, c.a * in.alpha);
+    }
     switch (in.kind) {
     case 0: { // kayak
         float wake = sdSegment(p, float2(-14.0, 0.0), float2(-34.0, 0.0)) - 1.6 - (p.x < -14.0 ? (-14.0 - p.x) * 0.12 : 0.0);
