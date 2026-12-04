@@ -3,6 +3,7 @@ import AtollStage from "@/components/atoll/AtollStage";
 import {
   DesktopControls,
   IslandControls,
+  IsoControls,
   LegibilityControls,
   PixelControls,
   ShapeControls,
@@ -127,6 +128,20 @@ const jsonLd = {
             </p>
             <div class="mt-6">
               <ThemePicker client:load />
+            </div>
+          </section>
+
+          <section aria-labelledby="iso">
+            <h2 id="iso" class="font-pixel text-2xl leading-tight text-link">
+              Stand the map up
+            </h2>
+            <p class="mt-3 text-muted-foreground">
+              Isometric tilts every scene into 3D at the classic 2:1 angle. Islands rise on cliffs,
+              clouds float as slabs, forests stand around their clearings, and the kayaks, cats and
+              kites become little models. Your icons stay exactly where Finder put them.
+            </p>
+            <div class="mt-6">
+              <IsoControls client:load />
             </div>
           </section>
 

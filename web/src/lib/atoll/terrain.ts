@@ -39,6 +39,10 @@ export interface ThemeSettings {
   pixelArt: boolean;
   /** Points per pixel-art pixel, 2–8. */
   pixelSize: number;
+  /** Isometric view: raised tile islands and 3D visitors. Shore scenes only. */
+  iso: boolean;
+  /** Isometric cliff height in points, 8–32. */
+  height: number;
 }
 
 export const DEFAULT_SETTINGS: ThemeSettings = {
@@ -50,6 +54,8 @@ export const DEFAULT_SETTINGS: ThemeSettings = {
   visitors: true,
   pixelArt: true,
   pixelSize: 4,
+  iso: false,
+  height: 24,
 };
 
 export interface TerrainParams {

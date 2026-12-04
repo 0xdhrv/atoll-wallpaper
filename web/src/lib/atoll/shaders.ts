@@ -116,6 +116,50 @@ void main() {
 }
 `;
 
+/**
+ * Isometric coast field: one texel per world tile, holding the coast distance
+ * at the tile's center. Shapes arrive in world points.
+ */
+export const ISO_BAKE_FRAG = /* glsl */ `${COMMON}
+uniform int uCount;
+uniform vec4 uShapes[${MAX_SHAPES}]; // world center.xy, half.xy (points)
+uniform vec4 uT[${MAX_SHAPES / 4}];
+uniform float uTile;
+uniform vec2 uOrigin;
+uniform float uDistance;
+uniform float uAmp;
+uniform float uK;
+uniform float uCorner;
+uniform vec2 uSeedOffset;
+uniform int uGenerator;
+out vec4 outColor;
+
+void main() {
+  vec2 p = uOrigin + (floor(gl_FragCoord.xy) + 0.5) * uTile;
+  float d = 4000.0;
+  for (int i = 0; i < uCount; i++) {
+    vec4 s = uShapes[i];
+    float t = uT[i / 4][i % 4];
+    vec2 h = s.zw * t;
+    float r = min(uCorner * t, min(h.x, h.y));
+    vec2 q = abs(p - s.xy) - h + r;
+    float box = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    d = smin(d, box - uDistance * t + (1.0 - t) * (uAmp + 8.0), uK);
+  }
+  vec2 pt = p + uSeedOffset;
+  float n;
+  if (uGenerator == 1) n = 0.7 * snoise(pt / 52.0) + 0.3 * snoise(pt / 26.0);
+  else if (uGenerator == 2) n = 0.5 * snoise(pt / 90.0) + 0.5 * snoise(pt / 22.0);
+  else n = 0.65 * snoise(pt / 170.0) + 0.35 * snoise(pt / 62.0);
+  float sd = clamp(d + clamp(n, -1.0, 1.0) * uAmp, -2047.0, 2047.0);
+  float x = floor((sd + 2048.0) / 4096.0 * 16777215.0 + 0.5);
+  float r8 = floor(x / 65536.0);
+  float g8 = floor((x - r8 * 65536.0) / 256.0);
+  float b8 = x - r8 * 65536.0 - g8 * 256.0;
+  outColor = vec4(r8, g8, b8, 255.0) / 255.0;
+}
+`;
+
 export const COMPOSITE_FRAG = /* glsl */ `${COMMON}
 uniform sampler2D uDetail;
 uniform vec3 uPlate, uEdge, uLine, uNear, uFar, uAccent, uShadow;
@@ -138,6 +182,15 @@ uniform float uNightness;
 uniform float uGolden;
 uniform vec2 uCursor;
 uniform float uCursorActive;
+uniform int uIso;
+uniform sampler2D uTiles;  // world tile grid: coast distance at each tile's center
+uniform vec2 uTileN;       // grid size, tiles
+uniform float uTile;       // tile edge, world points
+uniform vec2 uOrigin;      // world position of tile (0, 0)
+uniform float uTop;        // island top height, points
+uniform float uBeach;      // beach step height, points
+uniform float uSlab;       // cloud thickness, points
+uniform float uMaxH;       // highest point in the scene, points
 out vec4 outColor;
 
 struct Shade {
@@ -323,6 +376,233 @@ vec3 shadeClearing(Shade sh) {
   return col;
 }
 
+// ---- isometric: tile columns ray-cast along the 2:1 view
+
+float gWind; // animation time, for clouds that drift tile by tile
+
+float tileF(vec2 c) {
+  if (c.x < 0.0 || c.y < 0.0 || c.x >= uTileN.x || c.y >= uTileN.y) return 999.0;
+  vec3 b = floor(texelFetch(uTiles, ivec2(c), 0).rgb * 255.0 + 0.5);
+  return (b.r * 65536.0 + b.g * 256.0 + b.b) / 16777215.0 * 4096.0 - 2048.0;
+}
+
+/** Coast distance between tile centres, for smooth bands. */
+float tileFs(vec2 w) {
+  vec2 g = (w - uOrigin) / uTile - 0.5;
+  vec2 i = floor(g), f = fract(g);
+  return mix(mix(tileF(i), tileF(i + vec2(1.0, 0.0)), f.x),
+             mix(tileF(i + vec2(0.0, 1.0)), tileF(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+/** Heights snap to whole pixel-art cells. */
+float qh(float h) {
+  return uPixelCell > 0.5 ? max(uPixelCell, floor(h / uPixelCell + 0.5) * uPixelCell) : h;
+}
+
+float isoUnit() { return max(uPixelCell, 2.0); }
+
+/** Dune height: rolling crests that rise away from the clearing. Mirrored in iso.ts. */
+float duneHeight(vec2 w, float f) {
+  float roll = 0.5 + 0.5 * sin(w.x / 41.0 + 1.3) * sin(w.y / 33.0 + 0.7);
+  return uTop * (0.45 + 0.55 * roll) * clamp(f / (3.0 * uTile), 0.35, 1.0);
+}
+
+/**
+ * What stands on a tile, as (bottom, top) heights; top <= bottom is bare ground.
+ * Shore: island, beach step, sea. Canopy: cloud slabs floating over the
+ * ground. Clearing: open ground inside, trees or dunes rising around it.
+ */
+vec2 spanOf(vec2 c, float f) {
+  if (uGenerator == 0) return vec2(0.0, f <= 0.0 ? uTop : (f <= uTile * 1.1 ? uBeach : 0.0));
+  float k = isoUnit();
+  if (uGenerator == 1) {
+    if (f <= 0.0) {
+      float bump = f > uBandPlate ? floor(hash21(c + vec2(31.0, 7.0)) * 2.99) * k : 0.0;
+      return vec2(uTop - uSlab, uTop + bump);
+    }
+    if (uCloudCover > 0.001 && f > 60.0) {
+      vec2 w = uOrigin + (c + 0.5) * uTile + uSeedOffset - vec2(gWind * 6.0, gWind * 2.0);
+      float density = fbm(w / 260.0) * 0.5 + 0.5;
+      if (density > mix(0.92, 0.38, uCloudCover)) return vec2(uTop + 5.0 * k - uSlab * 0.7, uTop + 5.0 * k);
+    }
+    return vec2(0.0);
+  }
+  if (f <= 0.0) return vec2(0.0);
+  if (uStyle == 2) return vec2(0.0, qh(duneHeight(uOrigin + (c + 0.5) * uTile, f)));
+  return vec2(0.0, qh(uTop * (hash21(c + vec2(57.0, 3.0)) > 0.5 ? 1.0 : 0.75)));
+}
+
+bool solidAt(vec2 c) {
+  vec2 sp = spanOf(c, tileF(c));
+  return sp.y > sp.x;
+}
+
+struct IsoHit {
+  float h;     // top of what was hit; 0 for the ground
+  float y;     // height of the hit point
+  vec2 c;      // tile
+  int face;    // 0 top, 1 right-facing side (+x), 2 left-facing side (+y)
+  float below; // where a side face ends
+  float f;     // the tile's coast distance
+};
+
+/**
+ * Walks the view ray down from the highest thing in the scene. The ground
+ * point under screen point p at height y is W0 + (y, y), so the ray crosses
+ * tiles towards -x, -y as it falls.
+ */
+IsoHit isoCast(vec2 W0) {
+  IsoHit r;
+  float y = uMaxH, prevTop = uMaxH;
+  vec2 c = floor((W0 + vec2(uMaxH) - uOrigin) / uTile);
+  int face = 0;
+  for (int i = 0; i < 64; i++) {
+    float f = tileF(c);
+    vec2 sp = spanOf(c, f);
+    vec2 lo = uOrigin + c * uTile;
+    float yx = lo.x - W0.x, yy = lo.y - W0.y;
+    float yExit = max(max(yx, yy), 0.0);
+    r.c = c;
+    r.f = f;
+    if (sp.y > sp.x) {
+      if (y <= sp.y && y >= sp.x) { // into the side, or starting on the top
+        r.h = sp.y;
+        r.y = y;
+        r.face = i == 0 ? 0 : face;
+        r.below = sp.x > 0.0 ? sp.x : min(prevTop, sp.y);
+        return r;
+      }
+      if (sp.y < y && sp.y >= yExit) { // onto the top
+        r.h = sp.y;
+        r.y = sp.y;
+        r.face = 0;
+        r.below = sp.y;
+        return r;
+      }
+    }
+    if (yExit <= 0.0) break; // reached the ground in this tile
+    y = yExit;
+    prevTop = sp.y > sp.x ? sp.y : 0.0;
+    if (yx >= yy) { c.x -= 1.0; face = 1; } else { c.y -= 1.0; face = 2; }
+  }
+  r.h = 0.0;
+  r.y = 0.0;
+  r.face = 0;
+  r.below = 0.0;
+  return r;
+}
+
+/** Distance in world points to the nearest raised neighbour across a tile edge. */
+float landEdge(vec2 c, vec2 l) {
+  float d = 99.0;
+  if (solidAt(c + vec2(1.0, 0.0))) d = min(d, (1.0 - l.x) * uTile);
+  if (solidAt(c - vec2(1.0, 0.0))) d = min(d, l.x * uTile);
+  if (solidAt(c + vec2(0.0, 1.0))) d = min(d, (1.0 - l.y) * uTile);
+  if (solidAt(c - vec2(0.0, 1.0))) d = min(d, l.y * uTile);
+  return d;
+}
+
+/** A light rim along the top edges that face the viewer, where the next tile is lower. */
+float frontRim(IsoHit hit, vec2 l, float line) {
+  float fx = spanOf(hit.c + vec2(1.0, 0.0), tileF(hit.c + vec2(1.0, 0.0))).y < hit.h ? 1.0 : 0.0;
+  float fy = spanOf(hit.c + vec2(0.0, 1.0), tileF(hit.c + vec2(0.0, 1.0))).y < hit.h ? 1.0 : 0.0;
+  return max(fx * step(1.0 - line / uTile, l.x), fy * step(1.0 - line / uTile, l.y));
+}
+
+vec3 isoSide(IsoHit hit, vec2 l, vec2 w, Shade sh, float line) {
+  bool lit = hit.face == 2;
+  float along = hit.face == 1 ? l.y : l.x;
+  float seam = sh.pixel ? step(along, line / uTile) : 1.0 - smoothstep(0.0, 1.0 / uTile, along);
+  if (uGenerator == 1) { // cloud: soft, pale, darker underneath
+    vec3 body = mix(uEdge, uLine, 0.35);
+    vec3 c = mix(body, uShadow, lit ? 0.1 : 0.28);
+    return mix(c, uShadow, step(hit.y - hit.below, line) * 0.18);
+  }
+  if (uGenerator == 2) {
+    if (uStyle == 2) { // dune flank with wind ripples
+      vec3 c = mix(uFar, uShadow, lit ? 0.12 : 0.38);
+      return mix(c, uNear, step(0.8, fract(hit.y / max(2.0 * line, 3.0) + along * 0.5)) * 0.2);
+    }
+    vec3 c = mix(uFar, uShadow, lit ? 0.28 : 0.55);
+    float leaf = step(0.62, hash21(floor(vec2(along * uTile, hit.y) / max(line, 1.5)) + hit.c * 17.0));
+    c = mix(c, uNear, leaf * 0.28);
+    return mix(c, uShadow, step(hit.y - hit.below, line) * 0.3);
+  }
+  bool onTop = hit.f <= 0.0;
+  vec3 base = onTop ? uPlate : uEdge;
+  vec3 c = lit ? mix(base, uShadow, 0.22) : mix(base, uShadow, 0.5);
+  c = mix(c, uShadow, seam * 0.18);
+  float period = max(uTop / 2.0, 3.0 * line);
+  c = mix(c, uShadow, step(1.0 - line / period, fract(hit.y / period)) * 0.16 * step(line, hit.h - hit.y));
+  c = mix(c, uEdge, step(hit.h - hit.y, line) * 0.55);
+  return mix(c, uShadow, step(hit.y - hit.below, line) * 0.25);
+}
+
+vec3 isoTop(IsoHit hit, vec2 l, Shade sh, float line) {
+  float rim = frontRim(hit, l, line);
+  if (uGenerator == 1) {
+    vec3 c;
+    if (hit.f > 0.0) c = mix(uEdge, uLine, 0.7); // a free cloud
+    else if (hit.f <= uBandPlate) return uPlate; // the label plate stays flat
+    else c = mix(uPlate, uEdge, qz(smoothstep(uBandPlate, 0.0, hit.f), 2.0, sh));
+    return mix(c, uLine, rim * 0.5);
+  }
+  if (uGenerator == 2) {
+    Shade t = sh;
+    t.s = max(hit.f, 6.0);
+    return mix(shadeClearing(t), uAccent, rim * 0.18);
+  }
+  bool onTop = hit.f <= 0.0;
+  if (onTop && hit.f <= uBandPlate) return uPlate;
+  vec3 c = onTop ? mix(uPlate, uEdge, qz(smoothstep(uBandPlate, 0.0, hit.f), 2.0, sh)) : mix(uEdge, uLine, 0.12);
+  return mix(c, uLine, rim * 0.35);
+}
+
+vec3 isoGround(IsoHit hit, vec2 l, vec2 w, Shade sh) {
+  float edge = landEdge(hit.c, l);
+  if (uGenerator == 1) {
+    vec2 pt = sh.pt;
+    float m = fbm(pt / 160.0) * 0.5 + 0.5;
+    vec3 g = mix(uNear, uFar, qz(m, 3.0, sh));
+    float gust = snoise(vec2(pt.x - sh.t * 40.0, pt.y * 1.6 - sh.t * 8.0) / 220.0);
+    g = mix(g, uAccent, qz(smoothstep(0.55, 0.9, gust), 2.0, sh) * 0.22);
+    // Noon shadow: straight under each cloud, so the gap shows how high it floats.
+    vec2 sp = spanOf(hit.c, hit.f);
+    return mix(g, uShadow, (sp.y > sp.x ? 1.0 : 0.0) * 0.32);
+  }
+  if (uGenerator == 2) {
+    vec3 c = mix(uPlate, uShadow, qz(smoothstep(-22.0, 0.0, hit.f), 3.0, sh) * 0.45);
+    return mix(c, uShadow, edgeMask(edge, uTile * 0.5, 4.0, sh) * 0.25);
+  }
+  float fs = tileFs(w);
+  Shade ws = sh;
+  ws.s = max(fs, uBandLine + 3.5);
+  vec3 c = shadeShore(ws);
+  float breathe = 0.7 + 0.3 * sin(sh.t * 1.1 + snoise(sh.pt / 80.0) * 2.5);
+  c = mix(c, uShadow, edgeMask(edge, uBandLine * 1.6, 3.0, sh) * 0.12);
+  return mix(c, uLine, edgeMask(edge, uBandLine * 0.45 * breathe, 1.0, sh));
+}
+
+vec3 shadeIso(inout Shade sh, vec2 spx) {
+  gWind = sh.t;
+  vec2 p = spx / uScale;
+  vec2 W0 = vec2(p.y + p.x * 0.5, p.y - p.x * 0.5);
+  IsoHit hit = isoCast(W0);
+  vec2 w = W0 + vec2(hit.y);
+  vec2 l = (w - uOrigin) / uTile - hit.c;
+  sh.pt = w + uSeedOffset;
+  float line = max(uPixelCell, 1.25);
+  vec3 c;
+  if (hit.face != 0) c = isoSide(hit, l, w, sh, line);
+  else if (hit.h > 0.0) c = isoTop(hit, l, sh, line);
+  else c = isoGround(hit, l, w, sh);
+  // Ripples and fireflies: only on bare ground or water, by coast distance.
+  bool bare = hit.face == 0 && hit.h <= 0.0;
+  sh.s = bare ? (uGenerator == 0 ? max(tileFs(w), 0.5) : hit.f) : -1.0;
+  if (uGenerator != 0) c = fireflies(c, sh, spx);
+  return c;
+}
+
 void main() {
   vec2 px = vec2(gl_FragCoord.x, uSize.y - gl_FragCoord.y);
   float cellPx = uPixelCell * uScale;
@@ -337,7 +617,9 @@ void main() {
   sh.dither = sh.pixel ? bayer4(cell) : 0.5;
 
   vec3 c;
-  if (uGenerator == 1) {
+  if (uIso == 1) {
+    c = shadeIso(sh, spx);
+  } else if (uGenerator == 1) {
     float sShadow = sampleS(spx - vec2(14.0, 18.0) * uScale);
     c = fireflies(shadeCanopy(sh, sShadow), sh, spx);
   } else if (uGenerator == 2) {
@@ -386,6 +668,9 @@ uniform int uKind;
 uniform float uAlpha;
 uniform float uCellPx;
 uniform float uNightness;
+uniform int uIso;
+uniform float uZTop;  // model height, points
+uniform float uModelScale;
 out vec4 outColor;
 
 float sdEllipse(vec2 p, vec2 r) {
@@ -404,6 +689,383 @@ vec4 over(vec4 dst, vec3 color, float d, bool pixel) {
   return vec4(mix(dst.rgb, color, a), max(dst.a, a));
 }
 
+// ---- isometric models. m is model space in points: x forward, y to the
+// side, z up. Each returns a colour with a = 1 where the model is solid.
+
+bool ell(vec3 q, vec3 r) { return length(q / r) <= 1.0; }
+bool ell2(vec2 q, vec2 r) { return length(q / r) <= 1.0; }
+vec4 solid(vec3 c) { return vec4(c, 1.0); }
+const vec4 NONE = vec4(0.0);
+
+vec4 mKayak(vec3 m, float ph) {
+  float a = sin(ph * 3.2) * 0.9;
+  vec2 dir = vec2(sin(a), cos(a));
+  vec2 q = m.xy - vec2(-0.5, 0.0);
+  float t = dot(q, dir), side = abs(dot(q, vec2(-dir.y, dir.x)));
+  float zp = 6.8 + t * 0.22;
+  if (abs(t) < 9.5 && abs(m.z - zp) < 0.6) {
+    if (abs(t) > 6.5 && side < 1.6) return solid(vec3(0.98, 0.86, 0.38));
+    if (side < 0.5) return solid(vec3(0.32, 0.32, 0.35));
+  }
+  if (length(vec3(m.xy - vec2(-0.3, 0.0), m.z - 9.6)) <= 1.8) return solid(vec3(0.95, 0.78, 0.62));
+  if (m.z > 2.6 && m.z <= 8.0 && length(q) <= 2.4 - 0.1 * (m.z - 2.6)) return solid(vec3(0.14, 0.18, 0.28));
+  if (m.z <= 2.6 && ell2(m.xy, vec2(13.0, 3.4 * (0.6 + 0.4 * m.z / 2.6)))) return solid(vec3(0.95, 0.38, 0.2));
+  if (m.z <= 3.2 && ell2(m.xy, vec2(12.0, 3.0)) && !ell2(q, vec2(3.6, 2.3))) return solid(vec3(0.8, 0.3, 0.15));
+  return NONE;
+}
+
+vec4 mSailboat(vec3 m, float ph) {
+  float sway = sin(ph * 0.8) * 0.12;
+  float y = m.y - sway * (m.z - 3.0);
+  if (m.z >= 21.5 && m.z <= 23.5 && m.x > 1.5 && m.x < 4.5 && abs(y) < 0.5) return solid(vec3(0.9, 0.3, 0.3));
+  if (m.z >= 3.0 && m.z <= 24.0 && length(vec2(m.x - 1.5, y)) < 0.6) return solid(vec3(0.3, 0.24, 0.2));
+  if (abs(y) < 0.7 && m.x > -7.0 && m.x < 1.0 && m.z >= 4.5 && m.z <= 4.5 + 18.5 * (m.x + 7.0) / 8.0)
+    return solid(vec3(0.98, 0.97, 0.93));
+  if (m.z <= 3.0 && ell2(m.xy, vec2(11.0, 3.6 * (0.55 + 0.45 * m.z / 3.0)))) return solid(vec3(0.55, 0.32, 0.2));
+  if (m.z <= 3.6 && ell2(m.xy, vec2(10.4, 3.2))) return solid(vec3(0.78, 0.6, 0.4));
+  return NONE;
+}
+
+vec4 mDuck(vec3 m, float ph) {
+  m.z -= sin(ph * 2.0) * 0.3;
+  if (ell(m - vec3(8.3, 0.0, 5.6), vec3(1.7, 0.9, 0.6))) return solid(vec3(0.95, 0.65, 0.2));
+  if (length(m - vec3(5.5, 0.0, 6.0)) <= 2.6) return solid(vec3(0.15, 0.45, 0.25));
+  vec3 a = vec3(4.0, 0.0, 3.0), b = vec3(5.5, 0.0, 5.5);
+  vec3 pa = m - a, ba = b - a;
+  if (length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)) <= 1.3) return solid(vec3(0.15, 0.45, 0.25));
+  if (ell(m - vec3(0.0, 0.0, 1.8), vec3(7.0, 4.5, 3.0))) return solid(abs(m.y) > 2.6 && m.z > 2.2 ? vec3(0.62, 0.5, 0.38) : vec3(0.55, 0.42, 0.3));
+  return NONE;
+}
+
+vec4 mSeal(vec3 m, float ph) {
+  m.z -= sin(ph * 1.6) * 0.4;
+  vec3 dark = vec3(0.08, 0.08, 0.1);
+  if (length(m - vec3(11.6, 0.0, 3.9)) <= 0.6) return solid(dark);
+  if (length(m - vec3(10.6, 1.3, 4.7)) <= 0.6 || length(m - vec3(10.6, -1.3, 4.7)) <= 0.6) return solid(dark);
+  if (length(m - vec3(8.5, 0.0, 3.8)) <= 3.2) return solid(vec3(0.5, 0.52, 0.56));
+  if (ell(m - vec3(0.0, 0.0, 1.4), vec3(9.5, 4.4, 3.0))) return solid(vec3(0.42, 0.44, 0.48));
+  if (m.z <= 1.1 && (ell2(m.xy - vec2(-2.0, 5.2), vec2(3.0, 1.3)) || ell2(m.xy - vec2(-2.0, -5.2), vec2(3.0, 1.3))
+      || ell2(m.xy - vec2(-10.5, 0.0), vec2(2.0, 2.8)))) return solid(vec3(0.36, 0.38, 0.42));
+  return NONE;
+}
+
+vec4 mKoi(vec3 m, float ph) {
+  if (m.z > 1.6) return NONE;
+  float swish = sin(ph * 6.0) * 2.5;
+  vec2 tail = m.xy - vec2(-9.0, swish * 0.6);
+  if (m.z < 0.8 && max(abs(tail.y) - (tail.x + 4.0) * 0.8, max(tail.x, -tail.x - 4.0)) <= 0.0) return solid(vec3(0.97, 0.45, 0.18));
+  vec2 b = m.xy - vec2(0.0, swish * 0.15);
+  if (!ell2(b, vec2(8.0, 2.8 * (1.0 - 0.3 * m.z)))) return NONE;
+  if (length(m.xy - vec2(1.5, 0.6)) < 1.5 || length(m.xy - vec2(-3.5, -0.8)) < 1.1) return solid(vec3(0.99, 0.97, 0.93));
+  return solid(vec3(0.97, 0.52, 0.2));
+}
+
+vec4 mTurtle(vec3 m, float ph) {
+  float paddle = sin(ph * 2.4) * 1.5;
+  vec3 skin = vec3(0.45, 0.6, 0.38);
+  if (length(m - vec3(8.2, 0.0, 1.4)) <= 2.3) return solid(skin);
+  if (ell(m - vec3(0.0, 0.0, 0.3), vec3(7.0, 5.8, 3.6)))
+    return solid(m.z > 2.6 && fract((m.x + 7.0) / 4.6) > 0.12 && fract((m.y + 5.8) / 3.9) > 0.12 ? vec3(0.36, 0.52, 0.3) : vec3(0.28, 0.42, 0.24));
+  if (m.z <= 0.9 && (ell2(m.xy - vec2(4.0 + paddle * 0.3, 6.5), vec2(3.0, 1.4)) || ell2(m.xy - vec2(4.0 + paddle * 0.3, -6.5), vec2(3.0, 1.4))
+      || ell2(m.xy - vec2(-5.0 - paddle * 0.3, 4.8), vec2(2.0, 1.1)) || ell2(m.xy - vec2(-5.0 - paddle * 0.3, -4.8), vec2(2.0, 1.1))))
+    return solid(skin);
+  return NONE;
+}
+
+vec4 mRock(vec3 m, float ph) {
+  float a = atan(m.y, m.x);
+  float r = 7.0 + 1.3 * sin(a * 3.0 + ph) + 0.8 * sin(a * 5.0 + ph * 2.0);
+  float zH = 6.0 + 2.0 * fract(ph * 0.37);
+  float k = m.z / zH;
+  if (k > 1.0 || length(m.xy) > r * sqrt(max(0.0, 1.0 - k * k))) return NONE;
+  return solid(mix(vec3(0.46, 0.46, 0.44), vec3(0.64, 0.63, 0.6), step(0.75, k)));
+}
+
+vec4 mPalm(vec3 m, float ph) {
+  float sway = sin(ph * 1.1) * 0.12;
+  vec3 top = vec3(4.9, 0.0, 18.5);
+  vec2 q = m.xy - top.xy;
+  for (int i = 0; i < 6; i++) {
+    float a = float(i) * 1.047 + sway;
+    vec2 dir = vec2(cos(a), sin(a));
+    float t = dot(q, dir), side = abs(dot(q, vec2(-dir.y, dir.x)));
+    if (t < 0.0 || t > 11.0) continue;
+    float zf = top.z + 1.2 - 0.055 * t * t;
+    if (abs(m.z - zf) < 0.8 && side < 0.4 + 2.2 * sin(3.1416 * t / 11.0))
+      return solid(side < 0.45 ? vec3(0.3, 0.6, 0.3) : vec3(0.2, 0.5, 0.25));
+  }
+  if (length(m - top - vec3(0.7, 0.7, -1.2)) < 1.0 || length(m - top - vec3(-0.6, 0.8, -1.4)) < 1.0
+      || length(m - top - vec3(0.2, -0.9, -1.3)) < 1.0) return solid(vec3(0.4, 0.28, 0.15));
+  if (m.z <= 18.5 && length(m.xy - vec2(0.0145 * m.z * m.z, 0.0)) <= 1.7 - m.z * 0.03)
+    return solid(fract(m.z / 2.0) < 0.25 ? vec3(0.42, 0.3, 0.17) : vec3(0.55, 0.4, 0.23));
+  return NONE;
+}
+
+vec4 mIceberg(vec3 m, float ph) {
+  float a = atan(m.y, m.x);
+  float r = 11.0 + 2.0 * sin(a * 4.0 + ph) + 1.2 * sin(a * 7.0 + ph * 3.0);
+  if (m.z > 11.0 || length(m.xy) > r * (1.0 - 0.2 * floor(m.z / 3.0))) return NONE;
+  return solid(fract(m.z / 3.0) < 0.2 ? vec3(0.78, 0.9, 0.97) : vec3(0.92, 0.97, 1.0));
+}
+
+vec4 mCoral(vec3 m, float ph) {
+  for (int i = 0; i < 5; i++) {
+    float fi = float(i);
+    vec2 o = vec2(cos(fi * 1.3 + ph), sin(fi * 2.1 + ph)) * 4.5;
+    float zi = 2.0 + 3.0 * fract(fi * 0.37 + ph * 0.1);
+    if (m.z <= zi && length(m.xy - o) < (3.0 - fi * 0.3) * (1.0 - 0.35 * m.z / zi))
+      return solid(fract(ph * 0.21 + fi * 0.37) > 0.5 ? vec3(0.98, 0.5, 0.45) : vec3(0.98, 0.7, 0.35));
+  }
+  return NONE;
+}
+
+vec4 mLily(vec3 m, float ph) {
+  if (fract(ph * 0.37) > 0.5) {
+    vec3 f = m - vec3(-1.5, -1.0, 0.6);
+    if (f.z >= 0.0 && f.z <= 1.0 && length(f.xy) < 0.8) return solid(vec3(0.99, 0.9, 0.5));
+    if (f.z >= 0.0 && f.z <= 2.4 && length(f.xy) < 2.2 * (1.0 - f.z / 3.0) && length(f.xy) > 0.6) return solid(vec3(0.98, 0.72, 0.84));
+  }
+  float a = atan(m.y, m.x);
+  if (m.z <= 0.6 && length(m.xy) < 7.0 && abs(a - 0.4) > 0.28)
+    return solid(length(m.xy) < 4.5 ? vec3(0.36, 0.63, 0.34) : vec3(0.3, 0.55, 0.3));
+  return NONE;
+}
+
+vec4 mReeds(vec3 m, float ph) {
+  for (int i = 0; i < 4; i++) {
+    float fi = float(i);
+    float h = 12.0 - fi * 1.4;
+    if (m.z > h) continue;
+    vec2 base = vec2(-4.5 + fi * 3.0, (mod(fi, 2.0) * 2.0 - 1.0) * 1.5);
+    vec2 c = base + vec2(sin(ph * 1.3 + fi) * 1.2 * m.z / h, 0.0);
+    float d = length(m.xy - c);
+    if (m.z > h - 3.0 && d < 1.0) return solid(vec3(0.45, 0.3, 0.18));
+    if (d < 0.5) return solid(vec3(0.35, 0.52, 0.28));
+  }
+  return NONE;
+}
+
+float sdSeg3(vec3 p, vec3 a, vec3 b) {
+  vec3 pa = p - a, ba = b - a;
+  return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0));
+}
+
+vec4 mKiteFlier(vec3 m, float ph) {
+  vec3 kite = vec3(-22.0, -10.0, 30.0) + vec3(sin(ph * 0.9), 0.0, cos(ph * 1.3)) * 2.0;
+  vec3 q = m - kite;
+  // The kite faces the flier: a diamond standing in the x-z plane.
+  if (abs(q.y) < 0.7 && abs(q.x) / 6.0 + abs(q.z) / 9.0 <= 1.0) return solid(q.z > 0.0 ? vec3(0.95, 0.3, 0.35) : vec3(0.98, 0.8, 0.25));
+  for (int i = 1; i <= 3; i++) {
+    float fi = float(i);
+    if (length(q - vec3(sin(ph * 2.0 + fi) * 1.5, 0.0, -9.0 - fi * 2.6)) < 0.9) return solid(vec3(0.9, 0.3, 0.35));
+  }
+  if (sdSeg3(m, vec3(1.0, -1.2, 7.5), kite) < 0.3) return solid(vec3(0.15));
+  if (length(m - vec3(0.0, 0.0, 10.6)) <= 1.7) return solid(vec3(0.95, 0.8, 0.65));
+  if (m.z > 4.0 && m.z <= 9.0 && length(m.xy) <= 1.9) return solid(vec3(0.2, 0.25, 0.4));
+  if (sdSeg3(m, vec3(0.3, -1.6, 8.2), vec3(1.0, -1.2, 7.5) + vec3(0.0, 0.0, 0.0)) < 0.6) return solid(vec3(0.2, 0.25, 0.4));
+  float stride = sin(ph * 6.0) * 0.8;
+  if (m.z <= 4.0 && (length(m.xy - vec2(stride, 0.9)) <= 0.7 || length(m.xy - vec2(-stride, -0.9)) <= 0.7)) return solid(vec3(0.3, 0.28, 0.25));
+  return NONE;
+}
+
+vec2 birdAt(int i, float ph) {
+  float fi = float(i);
+  return vec2(-fi * 9.0, i == 1 ? 7.0 : (i == 2 ? -7.0 : 0.0)) + vec2(0.0, sin(ph * 0.7 + fi) * 0.8);
+}
+
+vec4 mBirds(vec3 m, float ph) {
+  for (int i = 0; i < 3; i++) {
+    float fi = float(i);
+    vec3 q = m - vec3(birdAt(i, ph), 30.0 + fi * 1.5);
+    if (ell(q, vec3(2.4, 0.9, 0.8))) return solid(vec3(0.2, 0.22, 0.3));
+    float flap = sin(ph * 7.0 + fi);
+    float span = abs(q.y);
+    if (span < 5.5 && abs(q.z - flap * span * 0.45) < 0.55 && abs(q.x + span * 0.25) < 1.5 * (1.0 - span / 6.5))
+      return solid(vec3(0.15, 0.18, 0.25));
+  }
+  return NONE;
+}
+
+vec4 mButterflies(vec3 m, float ph) {
+  for (int i = 0; i < 2; i++) {
+    float fi = float(i);
+    vec3 o = vec3(fi * -12.0 + sin(ph * 2.0 + fi) * 2.0, fi * 7.0 + cos(ph * 1.7) * 2.0, 8.0 + fi * 2.0 + sin(ph * 3.0 + fi) * 1.2);
+    vec3 q = m - o;
+    if (ell(q, vec3(2.4, 0.5, 0.5))) return solid(vec3(0.15, 0.12, 0.1));
+    float a = (0.25 + 0.75 * abs(sin(ph * 9.0 + fi * 1.3))) * 1.4; // wing lift
+    for (int s = -1; s <= 1; s += 2) {
+      float sy = float(s);
+      float r = q.y * sy * cos(a) + q.z * sin(a);
+      float off = -q.y * sy * sin(a) + q.z * cos(a);
+      if (r > 0.0 && abs(off) < 0.5 && ell2(vec2(q.x, r - 2.8), vec2(2.6, 2.8)))
+        return solid(i == 0 ? vec3(0.99, 0.82, 0.25) : vec3(0.45, 0.7, 0.98));
+    }
+  }
+  return NONE;
+}
+
+vec3 driftAt(int i, float ph) {
+  float fi = float(i);
+  return vec3(sin(ph * 0.6 + fi * 2.4) * 14.0, cos(ph * 0.45 + fi * 1.7) * 12.0, 10.0 + 6.0 * sin(ph * 0.7 + fi * 1.9));
+}
+
+/** Leaves and petals tumbling on the wind, high over the trees. */
+vec4 mDrift(vec3 m, float ph, bool petals) {
+  for (int i = 0; i < 5; i++) {
+    float fi = float(i);
+    if (!petals && i == 4) break;
+    vec3 o = driftAt(i, ph);
+    vec3 q = m - o;
+    float spin = ph * (0.8 + fi * 0.35);
+    vec2 r = vec2(q.x * cos(spin) - q.y * sin(spin), q.x * sin(spin) + q.y * cos(spin));
+    float tilt = q.z - r.x * 0.35 * sin(spin * 1.3);
+    vec2 size = petals ? vec2(3.8, 2.4) : vec2(4.4, 2.4);
+    if (abs(tilt) < 0.6 && ell2(r, size)) {
+      // A darker rim keeps them readable over canopy of the same hue.
+      float rim = ell2(r, size - 1.1) ? 1.0 : 0.62;
+      if (petals) return solid(mix(vec3(0.72, 0.3, 0.48), vec3(1.0, 0.92, 0.95), rim > 0.9 ? 1.0 : 0.0));
+      vec3 leaf = fi < 1.0 ? vec3(0.93, 0.52, 0.16) : (fi < 2.0 ? vec3(0.82, 0.25, 0.12) : (fi < 3.0 ? vec3(0.96, 0.76, 0.26) : vec3(0.7, 0.36, 0.14)));
+      return solid(leaf * rim);
+    }
+  }
+  return NONE;
+}
+
+vec4 mTumbleweed(vec3 m, float ph) {
+  vec3 q = m - vec3(0.0, 0.0, 5.0 + abs(sin(ph * 3.0)) * 1.5);
+  float a = ph * 3.0;
+  q = vec3(q.x * cos(a) + q.z * sin(a), q.y, -q.x * sin(a) + q.z * cos(a)); // rolls forward
+  float r = length(q);
+  if (r > 5.6) return NONE;
+  vec3 n = q / max(r, 0.001);
+  float twigs = max(step(0.86, abs(sin(n.x * 9.0 + n.y * 5.0))), step(0.86, abs(sin(n.y * 8.0 - n.z * 6.0))));
+  if (abs(r - 5.0) < 0.7 && twigs > 0.5) return solid(vec3(0.62, 0.45, 0.25));
+  if (r < 3.2 && step(0.9, abs(sin(n.z * 7.0 + n.x * 4.0))) > 0.5) return solid(vec3(0.5, 0.36, 0.2));
+  return NONE;
+}
+
+vec4 mCat(vec3 m, float ph) {
+  vec3 fur = vec3(0.91, 0.58, 0.29), stripe = vec3(0.74, 0.40, 0.17), paw = vec3(0.98, 0.94, 0.88);
+  float gait = sin(ph * 8.0);
+  float swish = sin(ph * 2.2) * 3.0;
+  vec3 hd = vec3(8.6, 0.0, 8.2 + sin(ph * 4.0) * 0.2);
+  float glow = smoothstep(0.35, 0.85, uNightness);
+  vec3 eye = mix(vec3(0.2, 0.25, 0.12), vec3(0.8, 1.0, 0.45) / (1.0 - 0.4 * uNightness), glow);
+  if (length(m - hd - vec3(3.1, 1.3, 0.6)) < 0.7 || length(m - hd - vec3(3.1, -1.3, 0.6)) < 0.7) return solid(eye);
+  if (length(m - hd - vec3(3.6, 0.0, -0.4)) < 0.5) return solid(vec3(0.93, 0.55, 0.6));
+  for (int s = -1; s <= 1; s += 2) { // ears
+    vec3 e = m - hd - vec3(0.4, float(s) * 1.9, 2.6);
+    if (e.z >= 0.0 && e.z < 2.4 && length(e.xy) < 1.2 * (1.0 - e.z / 2.4)) return solid(fur);
+  }
+  if (length(m - hd) <= 3.4) return solid(m.z > hd.z + 2.2 ? stripe : fur);
+  vec3 t0 = vec3(-6.5, 0.0, 6.0), t1 = vec3(-11.0, swish * 0.5, 9.5), t2 = vec3(-12.5, swish, 13.5);
+  float tail = min(sdSeg3(m, t0, t1), sdSeg3(m, t1, t2));
+  if (tail < 1.1) return solid(length(m - t2) < 2.0 ? stripe : fur);
+  vec3 b = m - vec3(0.0, 0.0, 5.6);
+  if (ell(b, vec3(7.5, 3.9, 2.9))) return solid(sin(m.x * 1.5 + 1.0) > 0.45 && b.z > 0.0 ? stripe : fur);
+  for (int i = 0; i < 4; i++) {
+    float sx = i < 2 ? 4.5 : -4.0, sy = (i % 2 == 0) ? 2.4 : -2.4;
+    float step0 = (i == 0 || i == 3) ? gait : -gait;
+    vec2 foot = vec2(sx + step0 * 1.2, sy);
+    if (m.z <= 4.5 && length(m.xy - foot) <= 1.15) return solid(m.z < 1.2 ? paw : fur);
+  }
+  return NONE;
+}
+
+vec4 mFlower(vec3 m, float ph) {
+  float f = fract(ph * 0.31);
+  vec3 col = f > 0.66 ? vec3(0.99, 0.95, 0.95) : (f > 0.33 ? vec3(0.99, 0.84, 0.3) : vec3(0.97, 0.6, 0.75));
+  vec3 head = vec3(0.0, 0.0, 6.0);
+  if (length(m - head) < 1.1) return solid(vec3(0.95, 0.72, 0.2));
+  for (int i = 0; i < 5; i++) {
+    float a = float(i) * 1.2566 + ph;
+    if (length(m - head - vec3(cos(a) * 2.2, sin(a) * 2.2, 0.3)) < 1.5) return solid(col);
+  }
+  if (m.z < 6.0 && length(m.xy) < 0.4) return solid(vec3(0.3, 0.55, 0.3));
+  if (abs(m.z - 2.5 - m.x * 0.3) < 0.4 && ell2(m.xy - vec2(1.8, 0.0), vec2(1.9, 0.8))) return solid(vec3(0.35, 0.6, 0.32));
+  return NONE;
+}
+
+vec4 mCactus(vec3 m, float ph) {
+  float a = atan(m.y, m.x);
+  vec3 dark = vec3(0.24, 0.46, 0.26), light = vec3(0.33, 0.58, 0.33);
+  vec3 rib = step(0.5, 0.5 + 0.5 * cos(a * 8.0)) > 0.5 ? light : dark;
+  if (length(m - vec3(0.0, 0.0, 16.4)) < 0.9) return solid(vec3(0.97, 0.55, 0.62));
+  if (length(m - vec3(0.0, 0.0, 14.0)) < 2.4 || (m.z < 14.0 && length(m.xy) < 2.4)) return solid(rib);
+  // Arms: out to the side, then up.
+  if (sdSeg3(m, vec3(0.0, 1.5, 6.0), vec3(0.0, 5.0, 6.0)) < 1.3 || sdSeg3(m, vec3(0.0, 5.0, 6.0), vec3(0.0, 5.0, 10.5)) < 1.3) return solid(light);
+  if (sdSeg3(m, vec3(0.0, -1.5, 8.0), vec3(0.0, -4.6, 8.0)) < 1.2 || sdSeg3(m, vec3(0.0, -4.6, 8.0), vec3(0.0, -4.6, 12.0)) < 1.2) return solid(dark);
+  return NONE;
+}
+
+vec4 mYarn(vec3 m, float ph) {
+  float pick = fract(ph * 0.29);
+  vec3 col = pick > 0.66 ? vec3(0.93, 0.45, 0.55) : (pick > 0.33 ? vec3(0.30, 0.68, 0.70) : vec3(0.95, 0.73, 0.27));
+  vec3 q = m - vec3(0.0, 0.0, 4.8);
+  if (length(q) > 5.0) return NONE;
+  vec3 n = normalize(q + 0.001);
+  float wind = min(abs(sin(dot(n, vec3(0.8, 0.5, 0.3)) * 9.0)), abs(sin(dot(n, vec3(-0.3, 0.7, 0.6)) * 8.0)));
+  return solid(wind < 0.25 ? col * 0.72 : col);
+}
+
+/** A model by sprite index, or a = -1 when it has no isometric model. */
+vec4 isoModel(int kind, vec3 m, float ph) {
+  if (kind == 0) return mKayak(m, ph);
+  if (kind == 1) return mKiteFlier(m, ph);
+  if (kind == 2) return mDuck(m, ph);
+  if (kind == 3) return mBirds(m, ph);
+  if (kind == 4) return mSailboat(m, ph);
+  if (kind == 5) return mDrift(m, ph, true);
+  if (kind == 6) return mSeal(m, ph);
+  if (kind == 7) return mKoi(m, ph);
+  if (kind == 8) return mButterflies(m, ph);
+  if (kind == 9) return mDrift(m, ph, false);
+  if (kind == 10) return mTumbleweed(m, ph);
+  if (kind == 11) return mTurtle(m, ph);
+  if (kind == 12) return mCat(m, ph);
+  if (kind == 16) return mRock(m, ph);
+  if (kind == 17) return mLily(m, ph);
+  if (kind == 18) return mIceberg(m, ph);
+  if (kind == 19) return mCoral(m, ph);
+  if (kind == 20) return mFlower(m, ph);
+  if (kind == 21) return mCactus(m, ph);
+  if (kind == 22) return mPalm(m, ph);
+  if (kind == 23) return mReeds(m, ph);
+  if (kind == 24) return mYarn(m, ph);
+  if (kind == 25) return NONE; // paw prints are only marks on the ground
+  return vec4(0.0, 0.0, 0.0, -1.0);
+}
+
+/** On the ground under a model: wakes, foam rings, shade. */
+vec4 isoGroundMark(int kind, vec2 m) {
+  bool boat = kind == 0 || kind == 2 || kind == 4 || kind == 6;
+  if (boat && m.x < -8.0 && m.x > -34.0 && abs(m.y) < 1.2 + (-8.0 - m.x) * 0.12) return vec4(vec3(1.0), 0.3);
+  if ((kind == 16 || kind == 18) && length(m) < 13.0) {
+    float a = atan(m.y, m.x);
+    float r = kind == 16 ? 7.0 + 1.3 * sin(a * 3.0) : 11.0 + 2.0 * sin(a * 4.0);
+    if (length(m) < r + 2.0) return vec4(vec3(1.0), 0.45);
+  }
+  if (kind == 22 && length(m - vec2(9.0, 3.0)) < 8.0) return vec4(vec3(0.0), 0.16);
+  if (kind == 3) {
+    for (int i = 0; i < 3; i++) if (ell2(m - birdAt(i, uPhase) - vec2(8.0, 8.0), vec2(3.0, 2.0))) return vec4(vec3(0.0), 0.12);
+  }
+  if (kind == 1 && ell2(m - vec2(-12.0, 0.0), vec2(5.0, 2.5))) return vec4(vec3(0.0), 0.12);
+  if (kind == 9 || kind == 5) { // shadows on the treetops below
+    for (int i = 0; i < 5; i++) if (length(m - driftAt(i, uPhase).xy) < 2.4) return vec4(vec3(0.0), 0.28);
+  }
+  if ((kind == 10 || kind == 24 || kind == 12 || kind == 21 || kind == 20) && ell2(m - vec2(1.5, 1.5), vec2(kind == 12 ? 8.0 : 5.0, kind == 12 ? 4.5 : 4.0)))
+    return vec4(vec3(0.0), 0.2);
+  if (kind == 25) {
+    float d = 10.0;
+    for (int i = 0; i < 4; i++) {
+      vec2 q = m - vec2(-8.0 + float(i) * 5.5, (i % 2 == 0) ? 2.4 : -2.4);
+      d = min(d, min(length(q / vec2(1.3, 1.5)) - 1.0, min(length(q - vec2(1.9, 0.0)) - 0.55, min(length(q - vec2(1.6, 1.25)), length(q - vec2(1.6, -1.25))) - 0.5)));
+    }
+    if (d <= 0.0) return vec4(vec3(0.25, 0.17, 0.12), 0.38);
+  }
+  return vec4(0.0);
+}
+
 vec2 rot(vec2 q, float a) {
   return vec2(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a));
 }
@@ -419,7 +1081,31 @@ void main() {
 
   vec4 c = vec4(0.0);
   float ph = uPhase;
-  if (uKind == 0) { // kayak
+  if (uIso == 1 && isoModel(uKind, vec3(0.0, 0.0, 99.0), ph).a >= 0.0) {
+    // Stacked slices: walk down from the model's top; the first solid one is seen.
+    vec2 d = (px - uCenter) / uSpriteScale / uModelScale;
+    float ch = cos(uHeading), sh = sin(uHeading);
+    for (int k = 0; k < 80; k++) {
+      float z = uZTop - float(k) * 0.5;
+      if (z < 0.0) break;
+      vec2 g = d + vec2(0.0, z);
+      vec2 wl = vec2(g.y + g.x * 0.5, g.y - g.x * 0.5);
+      vec2 m = vec2(wl.x * ch + wl.y * sh, -wl.x * sh + wl.y * ch);
+      vec4 hit = isoModel(uKind, vec3(m, z), ph);
+      if (hit.a <= 0.0) continue;
+      bool cap = isoModel(uKind, vec3(m, z + 0.75), ph).a <= 0.0;
+      float side = clamp((wl.y - wl.x) / (length(wl) + 0.001), -1.0, 1.0);
+      float shade = cap ? 1.08 : 0.8 + 0.14 * side;
+      c = vec4(hit.rgb * shade * (0.85 + 0.15 * z / max(uZTop, 1.0)), 1.0);
+      break;
+    }
+    if (c.a == 0.0) {
+      vec2 g = d;
+      vec2 wl = vec2(g.y + g.x * 0.5, g.y - g.x * 0.5);
+      vec4 mark = isoGroundMark(uKind, vec2(wl.x * ch + wl.y * sh, -wl.x * sh + wl.y * ch));
+      c = vec4(mark.rgb, pixel ? step(0.01, mark.a) * mark.a : mark.a);
+    }
+  } else if (uKind == 0) { // kayak
     float wake = sdSegment(p, vec2(-14.0, 0.0), vec2(-34.0, 0.0)) - 1.6 - (p.x < -14.0 ? (-14.0 - p.x) * 0.12 : 0.0);
     c = over(c, vec3(1.0), wake, pixel);
     c.a *= 0.3;

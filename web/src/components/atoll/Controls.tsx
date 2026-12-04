@@ -354,6 +354,60 @@ export function ShapeControls() {
   );
 }
 
+// MARK: - Isometric
+
+const VIEWS = [
+  { id: "flat", label: "Flat" },
+  { id: "iso", label: "Isometric" },
+] as const;
+
+export function IsoControls() {
+  const themeId = useAtoll((s) => s.themeId);
+  const settings = useAtoll((s) => s.settings);
+  const theme = themeById(themeId);
+  const what =
+    theme.generator === "canopy" ? "Cloud" : theme.generator === "clearing" ? "Tree" : "Cliff";
+  return (
+    <Panel>
+      <RadioGroup
+        value={settings.iso ? "iso" : "flat"}
+        onValueChange={(next) => {
+          if (!next) return;
+          setSettings({ iso: next === "iso" });
+          play("select");
+        }}
+        aria-label="View"
+        loop
+        className="grid grid-cols-2 gap-2"
+      >
+        {VIEWS.map((v) => (
+          <label
+            key={v.id}
+            className="flex min-h-12 cursor-pointer items-center justify-center rounded-md border border-border px-3 text-sm text-muted-foreground transition-[color,background-color,border-color,scale] duration-150 ease-out select-none hover:border-foreground/25 hover:text-foreground active:scale-[0.97] has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring has-data-checked:border-foreground/40 has-data-checked:bg-muted has-data-checked:text-foreground motion-reduce:transition-none motion-reduce:active:scale-100"
+          >
+            <Radio value={v.id} className="sr-only" />
+            {v.label}
+          </label>
+        ))}
+      </RadioGroup>
+      <Slider
+        label={`${what} height`}
+        value={settings.height}
+        min={8}
+        max={32}
+        format={pt}
+        onChange={(height) => setSettings({ height })}
+        disabled={!settings.iso}
+      />
+      <Note>
+        {settings.iso
+          ? `${what}s stand ${pt(settings.height)} tall, and every visitor is a little model.`
+          : "Switch to Isometric to raise the land."}
+      </Note>
+    </Panel>
+  );
+}
+
 // MARK: - Time of day
 
 const PHASE_LABEL = { dawn: "Dawn", day: "Day", dusk: "Dusk", night: "Night" } as const;

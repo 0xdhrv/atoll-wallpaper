@@ -5,9 +5,21 @@
 import { TerrainAnimator } from "./animator";
 import type { Palette } from "./color";
 import {
+  clearingHeight,
+  ISO_MODEL_HEIGHT,
+  isoGround,
+  isoHeights,
+  isoParams,
+  isoShape,
+  isoSurface,
+  isoTile,
+  worldHeading,
+} from "./iso";
+import {
   BAKE_FRAG,
   COMPOSITE_FRAG,
   FULLSCREEN_VERT,
+  ISO_BAKE_FRAG,
   MAX_RIPPLES,
   MAX_SHAPES,
   PRESENT_FRAG,
@@ -28,7 +40,7 @@ import {
   type TerrainShape,
   type ThemeSettings,
 } from "./terrain";
-import type { ThemeDefinition } from "./themes";
+import type { DecorationKind, ThemeDefinition, VisitorKind } from "./themes";
 import {
   DECORATION_SIZE,
   placeDecorations,
@@ -110,6 +122,9 @@ interface Target {
 export class AtollEngine {
   private gl: WebGL2RenderingContext;
   private bake!: Program;
+  private isoBake!: Program;
+  /** World tile grid for the isometric view. */
+  private tiles: (Target & { w: number; h: number }) | undefined;
   private composite!: Program;
   private sprite!: Program;
   private present!: Program;
@@ -189,27 +204,19 @@ export class AtollEngine {
   private init() {
     const gl = this.gl;
     this.bake = compile(gl, FULLSCREEN_VERT, BAKE_FRAG);
+    this.isoBake = compile(gl, FULLSCREEN_VERT, ISO_BAKE_FRAG);
+    this.tiles = undefined;
     this.composite = compile(gl, FULLSCREEN_VERT, COMPOSITE_FRAG);
     this.sprite = compile(gl, SPRITE_VERT, SPRITE_FRAG);
     this.present = compile(gl, FULLSCREEN_VERT, PRESENT_FRAG);
     this.vao = gl.createVertexArray();
   }
 
-  private target(): Target {
+  private target(w = this.pxW, h = this.pxH): Target {
     const gl = this.gl;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA8,
-      this.pxW,
-      this.pxH,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      null,
-    );
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -278,12 +285,15 @@ export class AtollEngine {
 
   setSettings(settings: ThemeSettings) {
     const visitorsChanged = settings.visitors !== this.settings.visitors;
+    const prev = this.settings;
     this.settings = settings;
     const before = this.params;
     this.recompute();
     if (
       before.distance !== this.params.distance ||
-      before.windingAmplitude !== this.params.windingAmplitude
+      before.windingAmplitude !== this.params.windingAmplitude ||
+      prev.iso !== settings.iso ||
+      prev.height !== settings.height
     ) {
       this.placeScenery();
       this.validateVisitors();
@@ -376,16 +386,47 @@ export class AtollEngine {
     return this.animator.settledRects.map((r) => shapeFromRect(r));
   }
 
-  /** Coast distance before noise, minus the noise bound. */
-  private fieldSampler(): FieldSampler {
-    const shapes = this.settledShapes();
+  get iso(): boolean {
+    return !!this.theme && this.settings.iso;
+  }
+
+  /** Tile size, heights, world grid and clamped params for the isometric view. */
+  private isoGeometry() {
+    const cell = this.params.pixelCell;
+    const tile = isoTile(cell);
+    const { top, beach, slab, maxH } = isoHeights(this.settings.height, cell, this.theme.generator);
+    const params = isoParams(this.params, tile);
+    const margin = maxH + 2 * tile;
+    const span = this.height + this.width / 2 + 2 * margin;
+    const n = Math.ceil(span / tile);
+    const origin = [-margin, -this.width / 2 - margin] as const;
+    return { tile, top, beach, slab, maxH, cell, params, origin, n };
+  }
+
+  /**
+   * Coast distance before noise, minus the noise bound. In the isometric view,
+   * negative on an island top and otherwise the distance to the nearest cliff.
+   */
+  private surface(shapes = this.settledShapes()): FieldSampler {
+    if (this.iso) {
+      const g = this.isoGeometry();
+      const gen = this.theme.generator;
+      const world = shapes.map((sh) => isoShape(sh, g.top, gen));
+      return (p) => isoSurface(p, world, g.params, g.top, gen);
+    }
     const params = this.params;
-    return (p) => fieldValue(p, shapes, params) - params.windingAmplitude;
+    return (p) => fieldValue(p, shapes, params);
+  }
+
+  private fieldSampler(): FieldSampler {
+    const f = this.surface();
+    const amp = this.params.windingAmplitude;
+    return (p) => f(p) - amp;
   }
 
   /** True over open water or ground, clear of every icon and label. */
   isOpen(p: Point): boolean {
-    const f = fieldValue(p, this.settledShapes(), this.params) - this.params.windingAmplitude;
+    const f = this.fieldSampler()(p);
     return (
       f > 6 &&
       distanceToRects(
@@ -460,7 +501,7 @@ export class AtollEngine {
       count,
       { w: this.width, h: this.height },
       this.rects.map((r) => r.rect),
-      (p) => fieldValue(p, shapes, params),
+      this.surface(shapes),
       params.windingAmplitude,
       seed >>> 0,
     );
@@ -518,7 +559,7 @@ export class AtollEngine {
     if (!this.theme || this.theme.generator !== "shore" || this.rects.length === 0) return [];
     const bounds = this.rects.map((r) => r.rect);
     const groups = islandGroups(bounds, 2 * this.params.distance);
-    const shapes = bounds.map((r) => shapeFromRect(r));
+    const surface = this.surface(bounds.map((r) => shapeFromRect(r)));
     const out: IslandLabel[] = [];
     for (const group of groups) {
       const folders = group.filter((i) => this.rects[i]!.folder);
@@ -546,11 +587,7 @@ export class AtollEngine {
           { x: c.x, y: c.y + size.h },
           { x: c.x + size.w, y: c.y + size.h },
         ];
-        if (
-          corners.every(
-            (p) => fieldValue(p, shapes, this.params) - this.params.windingAmplitude > 16,
-          )
-        ) {
+        if (corners.every((p) => surface(p) - this.params.windingAmplitude > 16)) {
           out.push({ text: name, ...c });
           break;
         }
@@ -637,7 +674,45 @@ export class AtollEngine {
     return [(this.params.seed & 0xffff) * 0.37, (this.params.seed >>> 16) * 0.53];
   }
 
+  private encodeIsoBake(now: number) {
+    const gl = this.gl;
+    const g = this.isoGeometry();
+    if (!this.tiles || this.tiles.w !== g.n || this.tiles.h !== g.n) {
+      this.release(this.tiles);
+      this.tiles = { ...this.target(g.n, g.n), w: g.n, h: g.n };
+    }
+    const shapes = this.animator.shapes(now).slice(0, MAX_SHAPES);
+    const packed = new Float32Array(MAX_SHAPES * 4);
+    const ts = new Float32Array(MAX_SHAPES);
+    shapes.forEach((sh, i) => {
+      const w = isoShape(sh, g.top, this.theme.generator);
+      packed.set([w.cx, w.cy, w.hw, w.hh], i * 4);
+      ts[i] = sh.t;
+    });
+    const b = this.isoBake;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.tiles.fbo);
+    gl.viewport(0, 0, g.n, g.n);
+    gl.useProgram(b.program);
+    gl.uniform1i(b.u.uCount!, shapes.length);
+    gl.uniform4fv(b.u.uShapes!, packed);
+    gl.uniform4fv(b.u.uT!, ts);
+    gl.uniform1f(b.u.uTile!, g.tile);
+    gl.uniform2f(b.u.uOrigin!, ...g.origin);
+    gl.uniform1f(b.u.uDistance!, g.params.distance);
+    gl.uniform1f(b.u.uAmp!, g.params.windingAmplitude);
+    gl.uniform1f(b.u.uK!, g.params.smoothingK);
+    gl.uniform1f(b.u.uCorner!, g.params.cornerRadius);
+    gl.uniform2f(b.u.uSeedOffset!, ...this.seedOffset());
+    gl.uniform1i(b.u.uGenerator!, GENERATOR_INDEX[this.theme.generator]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.viewport(0, 0, this.pxW, this.pxH);
+  }
+
   private encodeBake(now: number) {
+    if (this.iso) {
+      this.encodeIsoBake(now);
+      return;
+    }
     const gl = this.gl;
     const shapes = this.animator.shapes(now).slice(0, MAX_SHAPES);
     const s = this.scale;
@@ -708,7 +783,38 @@ export class AtollEngine {
     const cur = this.cursor;
     gl.uniform2f(u.uCursor!, cur ? cur.x * this.scale : -9999, cur ? cur.y * this.scale : -9999);
     gl.uniform1f(u.uCursorActive!, cur ? 1 : 0);
+    gl.uniform1i(u.uIso!, this.iso ? 1 : 0);
+    gl.uniform1i(u.uTiles!, 1);
+    if (this.iso && this.tiles) {
+      const g = this.isoGeometry();
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.tiles.tex);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.uniform2f(u.uTileN!, this.tiles.w, this.tiles.h);
+      gl.uniform1f(u.uTile!, g.tile);
+      gl.uniform2f(u.uOrigin!, ...g.origin);
+      gl.uniform1f(u.uTop!, g.top);
+      gl.uniform1f(u.uBeach!, g.beach);
+      gl.uniform1f(u.uSlab!, g.slab);
+      gl.uniform1f(u.uMaxH!, g.maxH);
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /**
+   * How far up the screen a sprite stands: on the trees or dunes around a
+   * clearing, and above the treetops for things carried by the wind.
+   */
+  private spriteLift(): (x: number, y: number, kind: VisitorKind | DecorationKind) => number {
+    if (!this.iso || this.theme.generator !== "clearing") return () => 0;
+    const g = this.isoGeometry();
+    const world = this.settledShapes().map((sh) => isoShape(sh, g.top, "clearing"));
+    const dunes = this.theme.style === "dunes";
+    return (x, y, kind) => {
+      if (kind === "leaves" || kind === "petals") return g.top;
+      const p = { x, y };
+      return clearingHeight(p, isoGround(p, world, g.params), g, dunes);
+    };
   }
 
   private encodeSprites(now: number) {
@@ -726,38 +832,58 @@ export class AtollEngine {
     gl.uniform1f(u.uCellPx!, cell);
     gl.uniform1f(u.uNightness!, this.nightness);
     gl.uniform1f(u.uSpriteScale!, this.scale);
+    const iso = this.iso;
+    gl.uniform1i(u.uIso!, iso ? 1 : 0);
+    const lift = this.spriteLift();
     const draw = (
       x: number,
       y: number,
       heading: number,
       phase: number,
       half: number,
-      kind: number,
+      kind: VisitorKind | DecorationKind,
       alpha: number,
+      scale = 1,
     ) => {
-      gl.uniform2f(u.uCenter!, snap(x * this.scale), snap(y * this.scale));
-      gl.uniform1f(u.uHeading!, heading);
+      const z = iso ? (ISO_MODEL_HEIGHT[kind] ?? 0) : 0;
+      // Models need more pixel-art cells than flat sprites to read as 3D.
+      const modelScale = (pixel ? 1.9 : 1.3) * scale;
+      const up = z > 0 ? lift(x, y, kind) : 0;
+      gl.uniform2f(u.uCenter!, snap(x * this.scale), snap((y - up) * this.scale));
+      gl.uniform1f(u.uHeading!, z > 0 ? worldHeading(heading) : heading);
       gl.uniform1f(u.uPhase!, phase);
-      gl.uniform1f(u.uHalf!, half * this.scale);
-      gl.uniform1i(u.uKind!, kind);
+      gl.uniform1f(u.uHalf!, (z > 0 ? (half + z) * modelScale : half) * this.scale);
+      gl.uniform1f(u.uModelScale!, modelScale);
+      gl.uniform1i(u.uKind!, SPRITE_INDEX[kind]);
+      gl.uniform1f(u.uZTop!, z);
       gl.uniform1f(u.uAlpha!, alpha);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
-    // Scenery first, so visitors pass over it.
+    const sprites: { y: number; paint: () => void }[] = [];
+    // Scenery first, so visitors pass over it; in the isometric view, back to front.
     for (const d of this.decorations) {
       const sways = d.kind === "palm" || d.kind === "reed";
       const t = this.reducedMotion ? 0 : now;
       const phase = sways ? (pixel ? Math.floor((t + d.phase) * 4) / 4 : t + d.phase) : d.phase;
       const half = DECORATION_SIZE[d.kind] * d.scale * 1.5 * (pixel ? 1.4 : 1);
-      draw(d.x, d.y, ROTATES[d.kind] ? d.rotation : 0, phase, half, SPRITE_INDEX[d.kind], 1);
+      const rotation = ROTATES[d.kind] ? d.rotation : 0;
+      sprites.push({
+        y: d.y,
+        paint: () => draw(d.x, d.y, rotation, phase, half, d.kind, 1, d.scale),
+      });
     }
     for (const v of this.visitors) {
       const heading = pixel ? Math.round(v.heading / (Math.PI / 4)) * (Math.PI / 4) : v.heading;
       const phase = pixel ? Math.floor(v.phase * 8) / 8 : v.phase;
       const half = VISITOR_SPRITE[v.kind] * (pixel ? 1.4 : 1);
       const alpha = pixel ? (this.visitorFade >= 0.5 ? 1 : 0) : this.visitorFade;
-      draw(v.x, v.y, heading, phase, half, SPRITE_INDEX[v.kind], alpha);
+      sprites.push({
+        y: iso ? v.y : Number.POSITIVE_INFINITY,
+        paint: () => draw(v.x, v.y, heading, phase, half, v.kind, alpha),
+      });
     }
+    if (iso) sprites.sort((a, b) => a.y - b.y);
+    for (const s of sprites) s.paint();
     gl.disable(gl.BLEND);
   }
 
