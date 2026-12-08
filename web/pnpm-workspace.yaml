@@ -4,7 +4,7 @@ allowBuilds:
   workerd: true
 catalog:
   vite: npm:@voidzero-dev/vite-plus-core@1.5.1
-  vite-plus: 1.5.1
+  vite-plus: 1.8.0
 minimumReleaseAgeExclude:
   - miniflare@5.20261023.3-beta
   - wrangler@4.156.0
