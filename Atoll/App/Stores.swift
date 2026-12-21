@@ -30,6 +30,21 @@ enum ThemeStore {
         return url
     }
 
+    /// Moves a scene from the user's folder to the Trash. A built-in scene
+    /// it replaced comes back on the next load.
+    static func remove(id: String) throws {
+        let files = userFiles().filter {
+            (try? JSONDecoder().decode(ThemeDefinition.self, from: Data(contentsOf: $0)))?.id == id
+        }
+        guard !files.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+        for url in files { try FileManager.default.trashItem(at: url, resultingItemURL: nil) }
+    }
+
+    /// The file a user scene lives in, when there is one.
+    static func userFile(id: String) -> URL? {
+        userFiles().first { (try? JSONDecoder().decode(ThemeDefinition.self, from: Data(contentsOf: $0)))?.id == id }
+    }
+
     /// Loads the user's scenes, then Themes/*.json from the bundle. A user scene
     /// with a built-in id replaces it. Themes whose plate fails 4.5:1 against
     /// white label text are refused and never listed.

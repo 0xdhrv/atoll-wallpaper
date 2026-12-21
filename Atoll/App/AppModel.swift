@@ -94,6 +94,15 @@ final class AppModel {
         }
     }
     private(set) var loginVersion = 0
+    /// Agents may connect over MCP on 127.0.0.1. Off until the user turns it on.
+    var mcpEnabled: Bool {
+        didSet {
+            guard mcpEnabled != oldValue else { return }
+            store.set(mcpEnabled, "mcpEnabled")
+            mcpEnabled ? startMCP() : stopMCP()
+        }
+    }
+    private(set) var mcpState: MCPServer.State = .stopped
 
     // MARK: Internals
 
@@ -117,6 +126,7 @@ final class AppModel {
     @ObservationIgnored private var appearanceObservation: NSKeyValueObservation?
     @ObservationIgnored private var thumbnailTask: Task<Void, Never>?
     @ObservationIgnored private(set) lazy var cursor = CursorTracker(model: self)
+    @ObservationIgnored private var mcpServer: MCPServer?
 
     static let measure: TextMeasure = { text, size in
         (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size)]).width
@@ -142,6 +152,7 @@ final class AppModel {
         randomInterval = store.randomInterval
         lightingMode = UserDefaults.standard.string(forKey: "lightingMode").flatMap(LightingMode.init) ?? .clock
         interactive = store.bool("interactive", default: true)
+        mcpEnabled = store.bool("mcpEnabled", default: false)
         for t in themes { themeSettings[t.id] = store.settings(for: t.id) }
     }
 
@@ -167,6 +178,7 @@ final class AppModel {
             }
         }
         if interactive { cursor.start() }
+        if mcpEnabled { startMCP() }
 
         if !isOff && onboarded {
             turnOnInternal()
@@ -388,18 +400,27 @@ final class AppModel {
 
     /// A detached scene with the user's layout, for thumbnails, preview and exports.
     func makeOffscreenScene(themeID: String, width: CGFloat? = nil, placeholders: Bool = false, lighting: Lighting? = nil) -> TerrainScene? {
+        makeOffscreenScene(theme: theme(themeID), settings: settings(for: themeID), width: width, placeholders: placeholders, lighting: lighting)
+    }
+
+    /// Any scene, saved or not, with the given settings. `sampleWhenEmpty`
+    /// stands in a tidy desktop when Atoll has no layout yet.
+    func makeOffscreenScene(
+        theme: ThemeDefinition, settings: ThemeSettings, width: CGFloat? = nil, placeholders: Bool = false,
+        lighting: Lighting? = nil, sampleWhenEmpty: Bool = false
+    ) -> TerrainScene? {
         guard var geometry = hosts.activeHost?.geometry ?? NSScreen.main?.geometry else { return nil }
         if let width { geometry.scale = width / geometry.frame.width }
-        let theme = theme(themeID)
         let light = lighting ?? self.lighting
-        let scene = TerrainScene(screen: geometry, theme: theme, palette: palette(for: theme, lighting: light), settings: settings(for: themeID))
+        let scene = TerrainScene(screen: geometry, theme: theme, palette: palette(for: theme, lighting: light), settings: settings)
         scene.lighting = light
         scene.drawPlaceholders = placeholders
         scene.namedIslands = namedIslands && !placeholders
         scene.desktopDetails = desktopDetails
-        if let layout {
-            let rects = iconRects(layout: layout, screen: geometry, measure: Self.measure)
-            scene.setRects(rects, items: layout.items, now: CACurrentMediaTime(), animate: false)
+        let source = sampleWhenEmpty && (layout?.items.isEmpty ?? true) ? SceneAuthoring.sampleLayout(screen: geometry) : layout
+        if let source {
+            let rects = iconRects(layout: source, screen: geometry, measure: Self.measure)
+            scene.setRects(rects, items: source.items, now: CACurrentMediaTime(), animate: false)
         }
         return scene
     }
@@ -765,6 +786,30 @@ final class AppModel {
                 NSAlert(error: error).runModal()
             }
         }
+    }
+
+    // MARK: - MCP
+
+    /// Port of the MCP endpoint; `defaults write app.atoll.Atoll mcpPort <n>` moves it.
+    nonisolated static var mcpPort: UInt16 {
+        let saved = UserDefaults.standard.integer(forKey: "mcpPort")
+        return (1024...65535).contains(saved) ? UInt16(saved) : 47_823
+    }
+
+    nonisolated static var mcpURL: String { "http://127.0.0.1:\(mcpPort)/mcp" }
+
+    private func startMCP() {
+        guard mcpServer == nil else { return }
+        let server = MCPServer(port: Self.mcpPort, dispatcher: makeMCPDispatcher(model: self))
+        server.onStateChange = { [weak self] state in self?.mcpState = state }
+        mcpServer = server
+        server.start()
+    }
+
+    private func stopMCP() {
+        mcpServer?.stop()
+        mcpServer = nil
+        mcpState = .stopped
     }
 
     // MARK: - Play mode (FR-18)

@@ -58,7 +58,7 @@ public func contrastRatio(_ a: RGB, _ b: RGB) -> Double {
 
 // MARK: - Theme definition
 
-public enum GeneratorKind: String, Codable, Hashable, Sendable {
+public enum GeneratorKind: String, Codable, Hashable, Sendable, CaseIterable {
     /// Land inside the field, water outside, foam on the coast.
     case shore
     /// Cloud puffs over each icon, ground outside, offset cloud shadow.
@@ -67,7 +67,7 @@ public enum GeneratorKind: String, Codable, Hashable, Sendable {
     case clearing
 }
 
-public enum VisitorKind: String, Codable, Hashable, Sendable {
+public enum VisitorKind: String, Codable, Hashable, Sendable, CaseIterable {
     case kayak, kiteFlier, duck, birds, sailboat, petals
     case seal, koi, butterflies, leaves, tumbleweed, turtle, cat
 }
@@ -110,7 +110,7 @@ public enum DecorationKind: String, Codable, Hashable, Sendable, CaseIterable {
     }
 }
 
-public enum ThemeStyle: String, Codable, Hashable, Sendable {
+public enum ThemeStyle: String, Codable, Hashable, Sendable, CaseIterable {
     case painted
     /// Hand-drawn: paper land, ink hatching in the water.
     case ink

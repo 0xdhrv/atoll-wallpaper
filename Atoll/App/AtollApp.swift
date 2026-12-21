@@ -6,6 +6,11 @@ import SwiftUI
 struct AtollApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
+    init() {
+        // `Atoll --mcp` is a stdio bridge for MCP clients: it never shows UI.
+        MCPBridge.runIfRequested()
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuContent(model: delegate.model, windows: delegate.windows)

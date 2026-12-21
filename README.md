@@ -122,6 +122,34 @@ Copy a file in `Atoll/Themes/`, give it a new `id` and `name`, and change the co
 colours must keep 4.5:1 contrast against white, or Atoll refuses the scene at load and logs
 which one. Render it with `--render ... <your-id>` to check it before opening a pull request.
 
+### Driving Atoll from an AI agent (MCP)
+
+Turn on **Settings › Advanced › Allow MCP connections**. Atoll then answers the Model Context
+Protocol at `http://127.0.0.1:47823/mcp`, on this Mac only (web pages are refused). Agents can
+switch scenes, change any setting, preview drafts and save new scenes.
+
+```bash
+claude mcp add --transport http atoll http://127.0.0.1:47823/mcp
+```
+
+Clients that start a stdio server (Claude Desktop) run Atoll's own binary as a bridge to the
+running app; **Copy Config for Claude Desktop** in the same pane gives the JSON.
+
+| Tool                    | Does                                                                |
+| ----------------------- | ------------------------------------------------------------------- |
+| `get_status`            | On/off, sync status, active scene, app-wide settings                |
+| `list_scenes`           | Every scene, built in or the user's                                 |
+| `get_scene`             | A scene's definition, slider values and ranges, share link          |
+| `select_scene`          | Shows a scene, or a random one                                      |
+| `update_scene_settings` | One scene's sliders (brightness, distance, pixel art…)              |
+| `update_app_settings`   | Light, visitors, isometric view, mirroring, random rotation…        |
+| `preview_scene`         | PNG of a saved scene or an unsaved draft, at any time of day        |
+| `create_scene`          | Validates and saves a scene to Application Support › Atoll › Themes |
+| `delete_scene`          | Moves one of the user's scenes to the Trash                         |
+
+Previews draw grey squares for icons and never filenames. `defaults write app.atoll.Atoll mcpPort <port>`
+moves the endpoint.
+
 ## Release
 
 `scripts/release.sh` runs the tests, builds Release with a Developer ID identity and the
