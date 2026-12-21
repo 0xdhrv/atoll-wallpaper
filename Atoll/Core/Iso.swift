@@ -33,11 +33,12 @@ public struct IsoHeights: Hashable, Sendable {
 public func isoHeights(height: Double, cell: Double, generator: GeneratorKind) -> IsoHeights {
     let top = isoSnapHeight(height, cell: cell)
     let unit = max(cell, 2)
+    let slab = isoSnapHeight(max(height * 0.4, 2 * unit), cell: cell)
     return IsoHeights(
         top: top,
         beach: isoSnapHeight(height * 0.4, cell: cell),
-        slab: isoSnapHeight(max(height * 0.4, 2 * unit), cell: cell),
-        maxH: generator == .canopy ? top + 5 * unit : top
+        slab: slab,
+        maxH: generator == .canopy ? top + slab + 5 * unit : top
     )
 }
 

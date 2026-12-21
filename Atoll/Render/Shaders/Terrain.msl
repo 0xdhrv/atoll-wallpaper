@@ -374,7 +374,30 @@ static float3 shadeShore(thread const Shade& sh, constant CompositeUniforms& u) 
     return c;
 }
 
-static float3 shadeCanopy(thread const Shade& sh, float sShadow, constant CompositeUniforms& u) {
+// Free clouds: at most one per cell of the drifting sky, each a few puffs
+// wide. Cover sets how many cells hold one, so clouds never shrink to specks.
+// Mirrored in web/src/lib/atoll/shaders.ts.
+
+/// The cloud in one cell: centre, then size (0 for clear sky).
+static float3 cloudIn(float2 cell, float2 cellSize, float cover) {
+    if (hash21(cell + float2(11.0, 29.0)) >= sqrt(cover)) return float3(0.0);
+    float2 jitter = float2(hash21(cell + float2(3.0, 17.0)), hash21(cell + float2(43.0, 7.0))) - 0.5;
+    return float3((cell + 0.5 + jitter * 0.35) * cellSize, mix(0.85, 1.2, hash21(cell + float2(5.0, 71.0))));
+}
+
+/// Depth inside a cloud in points, negative outside. q runs from its centre, x along its length.
+static float cloudDepth(float2 q, float size, float2 cell) {
+    if (size <= 0.0) return -99.0;
+    q /= size;
+    if (hash21(cell + float2(19.0, 2.0)) > 0.5) q.x = -q.x;
+    float d = 25.0 - length(q - float2(-3.0, -3.0));
+    d = max(d, 18.0 - length(q - float2(-27.0, 5.0)));
+    d = max(d, 20.0 - length(q - float2(22.0, 5.0)));
+    d = max(d, 11.0 - length(q - float2(39.0, 9.0)));
+    return d * size;
+}
+
+static float3 shadeCanopy(thread const Shade& sh, float sShadow, texture2d<half, access::read> detail, constant CompositeUniforms& u) {
     float s = sh.s, t = sh.t;
     float2 pt = sh.pt;
     // Ground: two clean tones, with gusts of wind moving across the grass.
@@ -385,11 +408,25 @@ static float3 shadeCanopy(thread const Shade& sh, float sShadow, constant Compos
 
     // Free clouds drifting over the open meadow, kept away from icons.
     float2 wind = float2(t * 6.0, t * 2.0);
-    float threshold = mix(0.92, 0.38, u.cloudCover);
-    float away = smoothstep(40.0, 140.0, s) * step(0.001, u.cloudCover);
-    float density = fbm((pt - wind) / 260.0) * 0.5 + 0.5;
-    float free = edgeMask(-density, -threshold, 0.05, sh) * away;
-    float freeShadow = edgeMask(-(fbm((pt - wind + float2(14.0, 18.0)) / 260.0) * 0.5 + 0.5), -threshold, 0.06, sh) * away;
+    float2 cellSize = float2(230.0, 170.0);
+    float free = 0.0, puff = 0.0, freeShadow = 0.0;
+    for (int i = 0; i < 2; i++) {
+        // First the cloud here, then the one whose shadow falls here.
+        float2 sky = pt - wind - (i == 0 ? float2(0.0) : float2(14.0, 18.0));
+        float2 cell = floor(sky / cellSize);
+        float3 cloud = cloudIn(cell, cellSize, u.cloudCover);
+        float depth = cloudDepth(sky - cloud.xy, cloud.z, cell);
+        if (depth <= 0.0) continue;
+        // The whole cloud fades by how close its centre is to an icon, so none is cut in half.
+        float centre = sampleS(detail, (cloud.xy + wind - u.seedOffset) * u.scale);
+        float mask = edgeMask(-depth, 0.0, 1.5, sh) * smoothstep(75.0, 125.0, centre);
+        if (i == 0) {
+            free = mask;
+            puff = q(smoothstep(0.0, 14.0, depth), 2.0, sh);
+        } else {
+            freeShadow = mask;
+        }
+    }
 
     // Cloud shadows, offset (+14, +18) pt.
     float shadow = max(edgeMask(sShadow, 2.0, 6.0, sh), freeShadow * 0.8);
@@ -404,8 +441,8 @@ static float3 shadeCanopy(thread const Shade& sh, float sShadow, constant Compos
     } else {
         c = mix(ground, u.line.rgb, edgeMask(s, 1.2, 1.2, sh) * 0.6);
     }
-    float3 freeColor = mix(u.edge.rgb, u.line.rgb, 0.7);
-    return mix(c, freeColor, free * 0.9);
+    float3 freeColor = mix(u.edge.rgb, u.line.rgb, 0.45 + 0.35 * puff);
+    return mix(c, freeColor, free * 0.95);
 }
 
 static float3 shadeClearing(thread const Shade& sh, constant CompositeUniforms& u) {
@@ -482,7 +519,7 @@ static float duneHeight(float2 w, float f, constant CompositeUniforms& u) {
 /// What stands on a tile, as (bottom, top) heights; top <= bottom is bare
 /// ground. Shore: island, beach step, sea. Canopy: cloud slabs floating over
 /// the ground. Clearing: open ground inside, trees or dunes rising around it.
-static float2 spanOf(float2 c, float f, float wind, constant CompositeUniforms& u) {
+static float2 spanOf(Tiles tiles, float2 c, float f, float wind, constant CompositeUniforms& u) {
     if (u.generator == 0) return float2(0.0, f <= 0.0 ? u.top : (f <= u.tile * 1.1 ? u.beach : 0.0));
     float k = max(u.pixelCell, 2.0);
     if (u.generator == 1) {
@@ -491,9 +528,23 @@ static float2 spanOf(float2 c, float f, float wind, constant CompositeUniforms& 
             return float2(u.top - u.slab, u.top + bump);
         }
         if (u.cloudCover > 0.001 && f > 60.0) {
-            float2 w = u.origin + (c + 0.5) * u.tile + u.seedOffset - float2(wind * 6.0, wind * 2.0);
-            float density = fbm(w / 260.0) * 0.5 + 0.5;
-            if (density > mix(0.92, 0.38, u.cloudCover)) return float2(u.top + 5.0 * k - u.slab * 0.7, u.top + 5.0 * k);
+            float2 toSky = u.seedOffset - float2(wind * 6.0, wind * 2.0);
+            float2 sky = u.origin + (c + 0.5) * u.tile + toSky;
+            float2 cell = floor(sky / 210.0);
+            float3 cloud = cloudIn(cell, float2(210.0), u.cloudCover);
+            float2 d = sky - cloud.xy;
+            // World (1, -1) runs along the screen, so clouds lie wide.
+            float2 along = float2(d.x - d.y, d.x + d.y) * 0.7071;
+            if (cloudDepth(along, cloud.z, cell) > 0.0) {
+                // Near an icon the whole cloud shrinks a little, then quickly away, so none is cut in half.
+                float centre = tileFs(tiles, cloud.xy - toSky, u);
+                float size = cloud.z * (0.6 * smoothstep(68.0, 80.0, centre) + 0.4 * smoothstep(80.0, 130.0, centre));
+                float depth = cloudDepth(along, size, cell);
+                if (depth > 0.0) {
+                    float base = u.top + 3.0 * k;
+                    return float2(base, base + u.slab + min(floor(depth / 9.0), 2.0) * k);
+                }
+            }
         }
         return float2(0.0);
     }
@@ -503,7 +554,7 @@ static float2 spanOf(float2 c, float f, float wind, constant CompositeUniforms& 
 }
 
 static bool solidAt(Tiles tiles, float2 c, float wind, constant CompositeUniforms& u) {
-    float2 sp = spanOf(c, tileF(tiles, c, u), wind, u);
+    float2 sp = spanOf(tiles, c, tileF(tiles, c, u), wind, u);
     return sp.y > sp.x;
 }
 
@@ -526,7 +577,7 @@ static IsoHit isoCast(Tiles tiles, float2 W0, float wind, constant CompositeUnif
     int face = 0;
     for (int i = 0; i < 64; i++) {
         float f = tileF(tiles, c, u);
-        float2 sp = spanOf(c, f, wind, u);
+        float2 sp = spanOf(tiles, c, f, wind, u);
         float2 lo = u.origin + c * u.tile;
         float yx = lo.x - W0.x, yy = lo.y - W0.y;
         float yExit = max(max(yx, yy), 0.0);
@@ -573,8 +624,8 @@ static float landEdge(Tiles tiles, float2 c, float2 l, float wind, constant Comp
 /// A light rim along the top edges that face the viewer, where the next tile is lower.
 static float frontRim(Tiles tiles, IsoHit hit, float2 l, float line, float wind, constant CompositeUniforms& u) {
     float2 nx = hit.c + float2(1.0, 0.0), ny = hit.c + float2(0.0, 1.0);
-    float fx = spanOf(nx, tileF(tiles, nx, u), wind, u).y < hit.h ? 1.0 : 0.0;
-    float fy = spanOf(ny, tileF(tiles, ny, u), wind, u).y < hit.h ? 1.0 : 0.0;
+    float fx = spanOf(tiles, nx, tileF(tiles, nx, u), wind, u).y < hit.h ? 1.0 : 0.0;
+    float fy = spanOf(tiles, ny, tileF(tiles, ny, u), wind, u).y < hit.h ? 1.0 : 0.0;
     return max(fx * step(1.0 - line / u.tile, l.x), fy * step(1.0 - line / u.tile, l.y));
 }
 
@@ -636,7 +687,7 @@ static float3 isoGround(Tiles tiles, IsoHit hit, float2 l, float2 w, thread cons
         float gust = snoise(float2(pt.x - sh.t * 40.0, pt.y * 1.6 - sh.t * 8.0) / 220.0);
         g = mix(g, u.accent.rgb, q(smoothstep(0.55, 0.9, gust), 2.0, sh) * 0.22);
         // Noon shadow: straight under each cloud, so the gap shows how high it floats.
-        float2 sp = spanOf(hit.c, hit.f, wind, u);
+        float2 sp = spanOf(tiles, hit.c, hit.f, wind, u);
         return mix(g, u.shadow.rgb, (sp.y > sp.x ? 1.0 : 0.0) * 0.32);
     }
     if (u.generator == 2) {
@@ -715,7 +766,7 @@ fragment float4 compositeFragment(FullscreenOut in [[stage_in]],
         c = shadeIso(tiles, sh, spx, u);
     } else if (u.generator == 1) {
         float sShadow = sampleS(detail, spx - float2(14.0, 18.0) * u.scale);
-        c = fireflies(shadeCanopy(sh, sShadow, u), sh, spx, u);
+        c = fireflies(shadeCanopy(sh, sShadow, detail, u), sh, spx, u);
     } else if (u.generator == 2) {
         c = fireflies(shadeClearing(sh, u), sh, spx, u);
     } else {

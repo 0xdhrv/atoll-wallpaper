@@ -30,11 +30,12 @@ export const snapHeight = (v: number, cell: number) =>
 export function isoHeights(height: number, cell: number, generator: GeneratorKind) {
   const top = snapHeight(height, cell);
   const unit = Math.max(cell, 2);
+  const slab = snapHeight(Math.max(height * 0.4, 2 * unit), cell);
   return {
     top,
     beach: snapHeight(height * 0.4, cell),
-    slab: snapHeight(Math.max(height * 0.4, 2 * unit), cell),
-    maxH: generator === "canopy" ? top + 5 * unit : top,
+    slab,
+    maxH: generator === "canopy" ? top + slab + 5 * unit : top,
   };
 }
 

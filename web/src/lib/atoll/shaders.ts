@@ -341,6 +341,29 @@ vec3 mossOver(vec3 c, Shade sh, vec2 spx) {
   return mix(c, mix(green, green * 0.8, speck), grown * 0.85);
 }
 
+// Free clouds: at most one per cell of the drifting sky, each a few puffs
+// wide. Cover sets how many cells hold one, so clouds never shrink to specks.
+// Mirrored in Atoll/Render/Shaders/Terrain.msl.
+
+/** The cloud in one cell: centre, then size (0 for clear sky). */
+vec3 cloudIn(vec2 cell, vec2 cellSize) {
+  if (hash21(cell + vec2(11.0, 29.0)) >= sqrt(uCloudCover)) return vec3(0.0);
+  vec2 jitter = vec2(hash21(cell + vec2(3.0, 17.0)), hash21(cell + vec2(43.0, 7.0))) - 0.5;
+  return vec3((cell + 0.5 + jitter * 0.35) * cellSize, mix(0.85, 1.2, hash21(cell + vec2(5.0, 71.0))));
+}
+
+/** Depth inside a cloud in points, negative outside. q runs from its centre, x along its length. */
+float cloudDepth(vec2 q, float size, vec2 cell) {
+  if (size <= 0.0) return -99.0;
+  q /= size;
+  if (hash21(cell + vec2(19.0, 2.0)) > 0.5) q.x = -q.x;
+  float d = 25.0 - length(q - vec2(-3.0, -3.0));
+  d = max(d, 18.0 - length(q - vec2(-27.0, 5.0)));
+  d = max(d, 20.0 - length(q - vec2(22.0, 5.0)));
+  d = max(d, 11.0 - length(q - vec2(39.0, 9.0)));
+  return d * size;
+}
+
 vec3 shadeCanopy(Shade sh, float sShadow) {
   float s = sh.s, t = sh.t;
   vec2 pt = sh.pt;
@@ -350,11 +373,25 @@ vec3 shadeCanopy(Shade sh, float sShadow) {
   ground = mix(ground, uAccent, qz(smoothstep(0.55, 0.9, gust), 2.0, sh) * 0.22);
 
   vec2 wind = vec2(t * 6.0, t * 2.0);
-  float threshold = mix(0.92, 0.38, uCloudCover);
-  float away = smoothstep(40.0, 140.0, s) * step(0.001, uCloudCover);
-  float density = fbm((pt - wind) / 260.0) * 0.5 + 0.5;
-  float freeC = edgeMask(-density, -threshold, 0.05, sh) * away;
-  float freeShadow = edgeMask(-(fbm((pt - wind + vec2(14.0, 18.0)) / 260.0) * 0.5 + 0.5), -threshold, 0.06, sh) * away;
+  vec2 cellSize = vec2(230.0, 170.0);
+  float freeC = 0.0, puff = 0.0, freeShadow = 0.0;
+  for (int i = 0; i < 2; i++) {
+    // First the cloud here, then the one whose shadow falls here.
+    vec2 sky = pt - wind - (i == 0 ? vec2(0.0) : vec2(14.0, 18.0));
+    vec2 cell = floor(sky / cellSize);
+    vec3 cloud = cloudIn(cell, cellSize);
+    float depth = cloudDepth(sky - cloud.xy, cloud.z, cell);
+    if (depth <= 0.0) continue;
+    // The whole cloud fades by how close its centre is to an icon, so none is cut in half.
+    float centre = sampleS((cloud.xy + wind - uSeedOffset) * uScale);
+    float mask = edgeMask(-depth, 0.0, 1.5, sh) * smoothstep(75.0, 125.0, centre);
+    if (i == 0) {
+      freeC = mask;
+      puff = qz(smoothstep(0.0, 14.0, depth), 2.0, sh);
+    } else {
+      freeShadow = mask;
+    }
+  }
 
   float shadow = max(edgeMask(sShadow, 2.0, 6.0, sh), freeShadow * 0.8);
   ground = mix(ground, uShadow, shadow * 0.32);
@@ -368,8 +405,8 @@ vec3 shadeCanopy(Shade sh, float sShadow) {
   } else {
     c = mix(ground, uLine, edgeMask(s, 1.2, 1.2, sh) * 0.6);
   }
-  vec3 freeColor = mix(uEdge, uLine, 0.7);
-  return mix(c, freeColor, freeC * 0.9);
+  vec3 freeColor = mix(uEdge, uLine, 0.45 + 0.35 * puff);
+  return mix(c, freeColor, freeC * 0.95);
 }
 
 vec3 shadeClearing(Shade sh) {
@@ -456,9 +493,23 @@ vec2 spanOf(vec2 c, float f) {
       return vec2(uTop - uSlab, uTop + bump);
     }
     if (uCloudCover > 0.001 && f > 60.0) {
-      vec2 w = uOrigin + (c + 0.5) * uTile + uSeedOffset - vec2(gWind * 6.0, gWind * 2.0);
-      float density = fbm(w / 260.0) * 0.5 + 0.5;
-      if (density > mix(0.92, 0.38, uCloudCover)) return vec2(uTop + 5.0 * k - uSlab * 0.7, uTop + 5.0 * k);
+      vec2 toSky = uSeedOffset - vec2(gWind * 6.0, gWind * 2.0);
+      vec2 sky = uOrigin + (c + 0.5) * uTile + toSky;
+      vec2 cell = floor(sky / 210.0);
+      vec3 cloud = cloudIn(cell, vec2(210.0));
+      vec2 d = sky - cloud.xy;
+      // World (1, -1) runs along the screen, so clouds lie wide.
+      vec2 along = vec2(d.x - d.y, d.x + d.y) * 0.7071;
+      if (cloudDepth(along, cloud.z, cell) > 0.0) {
+        // Near an icon the whole cloud shrinks a little, then quickly away, so none is cut in half.
+        float centre = tileFs(cloud.xy - toSky);
+        float size = cloud.z * (0.6 * smoothstep(68.0, 80.0, centre) + 0.4 * smoothstep(80.0, 130.0, centre));
+        float depth = cloudDepth(along, size, cell);
+        if (depth > 0.0) {
+          float base = uTop + 3.0 * k;
+          return vec2(base, base + uSlab + min(floor(depth / 9.0), 2.0) * k);
+        }
+      }
     }
     return vec2(0.0);
   }
