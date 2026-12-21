@@ -3,7 +3,7 @@
 
 import { mulberry32, unionRect, type Rect } from "./terrain";
 
-export type ItemKind = "folder" | "doc" | "image" | "pdf" | "archive";
+export type ItemKind = "folder" | "doc" | "image" | "pdf" | "archive" | "app" | "disk" | "alias";
 
 export interface DesktopItem {
   id: string;
@@ -11,6 +11,8 @@ export interface DesktopItem {
   kind: ItemKind;
   x: number;
   y: number;
+  /** Last modified, milliseconds since the epoch: old files grow moss. */
+  modified?: number;
 }
 
 export const ICON_SIZE = 64;
@@ -56,24 +58,48 @@ let counter = 0;
 export const newId = (prefix = "item") =>
   `${prefix}-${Date.now().toString(36)}-${(counter++).toString(36)}`;
 
-/** A lived-in desktop: a column on the right, a pair mid-screen, one lone folder. */
-export function initialItems(w: number, h: number): DesktopItem[] {
+const DAY = 86_400_000;
+
+/**
+ * A lived-in desktop: the disk and a column on the right, a pair and an app
+ * mid-screen, a folder with an app beside it, and an alias on its own.
+ */
+export function initialItems(w: number, h: number, now = Date.now()): DesktopItem[] {
   const right = w - 70;
   const top = MENU_BAR + 56;
   const items: DesktopItem[] = [
     { id: "projects", name: "Projects", kind: "folder", x: right, y: top },
-    { id: "invoices", name: "Invoices 2026", kind: "folder", x: right, y: top + GRID_Y },
+    {
+      id: "invoices",
+      name: "Invoices 2024",
+      kind: "folder",
+      x: right,
+      y: top + GRID_Y,
+      modified: now - 700 * DAY,
+    },
     {
       id: "shot",
       name: "Screenshot 2026-11-30 at 09.41.12.png",
       kind: "image",
       x: right,
       y: top + GRID_Y * 2,
+      modified: now - 3 * 3600_000,
     },
-    { id: "resume", name: "Résumé.pdf", kind: "pdf", x: right - GRID_X, y: top },
-    { id: "notes", name: "notes.md", kind: "doc", x: w * 0.42, y: h * 0.44 },
+    { id: "disk", name: "Macintosh HD", kind: "disk", x: right, y: top + GRID_Y * 3 + 20 },
+    {
+      id: "resume",
+      name: "Résumé.pdf",
+      kind: "pdf",
+      x: right - GRID_X,
+      y: top,
+      modified: now - 420 * DAY,
+    },
+    { id: "notes", name: "notes.md", kind: "doc", x: w * 0.42, y: h * 0.44, modified: now - DAY },
     { id: "moodboard", name: "moodboard.png", kind: "image", x: w * 0.42 + 96, y: h * 0.44 + 28 },
+    { id: "atoll", name: "Atoll", kind: "app", x: w * 0.42 + 40, y: h * 0.44 + 124 },
     { id: "trip", name: "Trip photos", kind: "folder", x: w * 0.16, y: h * 0.7 },
+    { id: "sketch", name: "Sketchbook", kind: "app", x: w * 0.16 + 100, y: h * 0.7 + 20 },
+    { id: "alias", name: "Projects alias", kind: "alias", x: w * 0.2, y: h * 0.24 },
   ];
   return items.map((it) => clampItem(it, w, h));
 }
@@ -127,6 +153,7 @@ export function makeMess(count: number, w: number, h: number, seed: number): Des
         id: newId("mess"),
         name,
         kind: kindOf(name),
+        modified: Date.now() - Math.floor(rng() * 3) * 200 * DAY,
         x: 60 + rng() * (w - 120),
         y: 60 + rng() * (h - 120),
       },

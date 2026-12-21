@@ -56,6 +56,8 @@ function desktopRects(items: DesktopItem[]): DesktopRect[] {
     rect: iconRects(it, measure).bounds,
     name: it.name,
     folder: it.kind === "folder",
+    kind: it.kind,
+    modified: it.modified,
   }));
 }
 

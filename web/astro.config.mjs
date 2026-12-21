@@ -1,5 +1,6 @@
 // @ts-check
 import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import cloudflare from "@astrojs/cloudflare";
 import react from "@astrojs/react";
@@ -7,6 +8,7 @@ import sitemap from "@astrojs/sitemap";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, envField, fontProviders } from "astro/config";
 
+import { labServer } from "./src/lib/atoll/lab-server.ts";
 import {
   availableLicensedFonts,
   LICENSED_FONTS,
@@ -187,7 +189,13 @@ export default defineConfig({
   // Vitest runs in Node; the adapter's workerd Vite plugin can't host its runner.
   ...(process.env.VITEST ? {} : { adapter: cloudflare() }),
   // /og is the page the social card is rendered from, not a page for people.
-  integrations: [react(), sitemap({ filter: (page) => !new URL(page).pathname.startsWith("/og") })],
+  // /lab is the dev-only Scene Lab.
+  integrations: [
+    react(),
+    sitemap({
+      filter: (page) => !["/og", "/lab"].some((p) => new URL(page).pathname.startsWith(p)),
+    }),
+  ],
   // A per-page <meta> CSP with hashes for every script and style Astro emits.
   // frame-ancestors can't go in a <meta>, so it's a header (src/lib/security-headers.ts).
   security: {
@@ -212,7 +220,8 @@ export default defineConfig({
     },
   },
   vite: {
-    plugins: [tailwindcss()],
+    // labServer only runs on the dev server: the Scene Lab's save and list endpoints.
+    plugins: [tailwindcss(), labServer(fileURLToPath(new URL(".", import.meta.url)))],
   },
   fonts,
   env: {

@@ -4,6 +4,7 @@
 
 import { TerrainAnimator } from "./animator";
 import type { Palette } from "./color";
+import type { ItemKind } from "./desktop";
 import {
   clearingHeight,
   ISO_MODEL_HEIGHT,
@@ -16,10 +17,23 @@ import {
   worldHeading,
 } from "./iso";
 import {
+  clutterSwell,
+  ferryPosition,
+  isScreenshot,
+  LANDMARK_ISO_HEIGHT,
+  LANDMARK_SIZE,
+  LANDMARK_SPRITE,
+  mossSources,
+  planDesktopFeatures,
+  type DesktopFeatures,
+  type MossSource,
+} from "./landmarks";
+import {
   BAKE_FRAG,
   COMPOSITE_FRAG,
   FULLSCREEN_VERT,
   ISO_BAKE_FRAG,
+  MAX_MOSS,
   MAX_RIPPLES,
   MAX_SHAPES,
   PRESENT_FRAG,
@@ -72,6 +86,10 @@ export interface DesktopRect {
   rect: Rect;
   name: string;
   folder: boolean;
+  /** What Finder says it is: apps, disks and aliases get landmarks. */
+  kind?: ItemKind;
+  /** Last modified, milliseconds since the epoch: old files grow moss. */
+  modified?: number | undefined;
 }
 
 export interface IslandLabel {
@@ -83,6 +101,8 @@ export interface IslandLabel {
 const GENERATOR_INDEX = { shore: 0, canopy: 1, clearing: 2 } as const;
 const STYLE_INDEX = { painted: 0, ink: 1, dunes: 2 } as const;
 const CROSSFADE = 0.6;
+const STEAM_LIFE = 2.6;
+const BOTTLE_DRIFT = 8;
 
 type Program = { program: WebGLProgram; u: Record<string, WebGLUniformLocation | null> };
 
@@ -157,6 +177,17 @@ export class AtollEngine {
   visitors: Visitor[] = [];
   private visitorFade = 1;
   private visitorRng = mulberry32(1);
+  // The desktop read into the scene (shore scenes): landmarks by item kind,
+  // bridges and ferries between islands, bottles, moss and swell.
+  private features: DesktopFeatures = { landmarks: [], ferries: [] };
+  private moss: MossSource[] = [];
+  private swell = 0;
+  /** Steam over land that has just surfaced. */
+  private steams: { x: number; y: number; start: number }[] = [];
+  /** Screenshots that arrived while running: their bottles drift in. */
+  private bottleArrivals = new Map<string, number>();
+  /** The clock file ages are judged by, ms since the epoch. Undefined is now. */
+  clockNow?: number;
   cursor: Point | null = null;
   /** Play mode: arrow-key direction for the first visitor. */
   steering: Point | null = null;
@@ -320,13 +351,21 @@ export class AtollEngine {
 
   private recompute() {
     this.params = terrainParams(this.theme, this.settings, this.rects.length);
+    this.swell = this.showsDesktopDetails ? clutterSwell(this.rects.length) : 0;
+  }
+
+  private get showsDesktopDetails() {
+    return !!this.theme && this.theme.generator === "shore";
   }
 
   /** New icon rects. With `animate`, land grows, sinks and slides over 600 ms. */
   setRects(rects: DesktopRect[], animate: boolean) {
     const now = performance.now() / 1000;
     const anim = animate && !this.reducedMotion;
-    if (anim) this.addLayoutRipples(this.rects, rects, now);
+    if (anim) {
+      this.addLayoutRipples(this.rects, rects, now);
+      this.addArrivals(this.rects, rects, now);
+    }
     this.rects = rects;
     this.recompute();
     this.animator.setTarget(
@@ -369,6 +408,21 @@ export class AtollEngine {
     }
     for (const [id, r] of oldById) if (!newById.has(id)) this.ripples.push(ring(r, -1));
     this.ripples = this.ripples.filter((x) => now - x.start < x.life).slice(-MAX_RIPPLES);
+  }
+
+  /** New land surfaces with steam; a new screenshot's bottle drifts in from open water. */
+  private addArrivals(old: DesktopRect[], next: DesktopRect[], now: number) {
+    if (!this.showsDesktopDetails) return;
+    const had = new Set(old.map((r) => r.id));
+    for (const r of next) {
+      if (had.has(r.id)) continue;
+      this.steams.push({ x: r.rect.x + r.rect.w / 2, y: r.rect.y, start: now });
+      if (isScreenshot(r.name)) this.bottleArrivals.set(r.id, now);
+    }
+    this.steams = this.steams.filter((s) => now - s.start < STEAM_LIFE).slice(-8);
+    for (const [id, t] of this.bottleArrivals) {
+      if (now - t >= BOTTLE_DRIFT) this.bottleArrivals.delete(id);
+    }
   }
 
   /** A small ring trailing the cursor, or a splash on click. */
@@ -484,7 +538,9 @@ export class AtollEngine {
     else if (this.visitors.length === 0) this.respawnVisitors();
   }
 
-  private placeScenery() {
+  /** Scatters the theme's decorations over the settled layout. */
+  placeScenery() {
+    this.planFeatures();
     if (!this.theme || this.theme.decorations.length === 0) {
       this.decorations = [];
       return;
@@ -504,15 +560,40 @@ export class AtollEngine {
       this.surface(shapes),
       params.windingAmplitude,
       seed >>> 0,
+    ).filter(
+      (d) =>
+        !this.features.landmarks.some(
+          (l) =>
+            Math.hypot(l.x - d.x, l.y - d.y) < DECORATION_SIZE[d.kind] + LANDMARK_SIZE[l.kind] + 4,
+        ),
     );
   }
 
-  private steerFor(v: Visitor): Point | null {
-    if (!this.steerTarget) return this.steering;
-    const dx = this.steerTarget.x - v.x;
-    const dy = this.steerTarget.y - v.y;
-    const d = Math.hypot(dx, dy);
-    return d < 6 ? { x: 0, y: 0 } : { x: dx / d, y: dy / d };
+  /** Lighthouses, volcanoes, stones, bridges, ferries, bottles and moss for the settled layout. */
+  private planFeatures() {
+    if (!this.showsDesktopDetails || this.rects.length === 0) {
+      this.features = { landmarks: [], ferries: [] };
+      this.moss = [];
+      return;
+    }
+    const items = this.rects.map((r) => ({
+      id: r.id,
+      kind: r.kind ?? (r.folder ? "folder" : "doc"),
+      name: r.name,
+      modified: r.modified,
+      bounds: r.rect,
+    }));
+    const now = this.clockNow ?? Date.now();
+    this.features = planDesktopFeatures(
+      items,
+      { w: this.width, h: this.height },
+      this.params.distance,
+      this.params.windingAmplitude,
+      this.surface(),
+      now,
+    );
+    // In the isometric view the plate sits on raised tiles: moss stays flat-only.
+    this.moss = this.iso ? [] : mossSources(items, now, MAX_MOSS);
   }
 
   private stepVisitors(dt: number) {
@@ -521,34 +602,13 @@ export class AtollEngine {
     const field = this.fieldSampler();
     const bounds = { w: this.width, h: this.height };
     const rects = this.rects.map((r) => r.rect);
-    // Visitors turn away from a cursor that comes close. A cat does the
-    // opposite: it stalks the cursor from further off and sits once it has
-    // caught up.
-    const resting = new Set<number>();
-    if (this.cursor) {
-      this.visitors.forEach((v, i) => {
-        const chases = v.kind === "cat";
-        const reach = chases ? 260 : 90;
-        const dx = v.x - this.cursor!.x;
-        const dy = v.y - this.cursor!.y;
-        const d = Math.hypot(dx, dy);
-        if (d >= reach || d <= 0) return;
-        if (chases && d < 30) resting.add(i);
-        const goal = chases ? Math.atan2(-dy, -dx) : Math.atan2(dy, dx);
-        let delta = (goal - v.heading) % (2 * Math.PI);
-        if (delta > Math.PI) delta -= 2 * Math.PI;
-        if (delta < -Math.PI) delta += 2 * Math.PI;
-        const pull = chases ? 4 * dt : 6 * dt * (1 - d / reach);
-        v.heading += delta * Math.min(1, pull);
-      });
-    }
     this.visitors = this.visitors.map((v, i) => {
-      if (resting.has(i)) return { ...v, phase: v.phase + dt };
-      const steer = i === 0 ? this.steerFor(v) : null;
-      if (steer) return steerVisitor(v, steer, dt, bounds, rects, field);
+      if (i === 0 && (this.steerTarget || this.steering)) {
+        return steerVisitor(v, this.steering, dt, bounds, rects, field, this.steerTarget);
+      }
       // Reduced motion: only the visitor someone is steering moves.
       if (this.reducedMotion) return v;
-      return stepVisitor(v, dt, bounds, rects, field, this.visitorRng);
+      return stepVisitor(v, dt, bounds, rects, field, this.visitorRng, this.cursor);
     });
   }
 
@@ -627,7 +687,9 @@ export class AtollEngine {
       animating ||
       this.ripples.length > 0 ||
       fading ||
-      this.visitors.length > 0;
+      this.visitors.length > 0 ||
+      this.steams.length > 0 ||
+      this.bottleArrivals.size > 0;
     if (!moving && !this.dirty && !this.needsBake && !this.bakedWhileAnimating) return;
     this.dirty = false;
     const gl = this.gl;
@@ -783,6 +845,17 @@ export class AtollEngine {
     const cur = this.cursor;
     gl.uniform2f(u.uCursor!, cur ? cur.x * this.scale : -9999, cur ? cur.y * this.scale : -9999);
     gl.uniform1f(u.uCursorActive!, cur ? 1 : 0);
+    gl.uniform1f(u.uSwell!, this.swell);
+    const moss = new Float32Array(MAX_MOSS * 4);
+    const amounts = new Float32Array(MAX_MOSS);
+    this.moss.forEach((m, i) => {
+      moss.set([m.cx * this.scale, m.cy * this.scale, m.hw * this.scale, m.hh * this.scale], i * 4);
+      amounts[i] = m.amount;
+    });
+    gl.uniform1i(u.uMossCount!, this.moss.length);
+    gl.uniform4fv(u.uMoss!, moss);
+    gl.uniform4fv(u.uMossAmount!, amounts);
+    gl.uniform1f(u.uMossReach!, this.params.distance * this.scale);
     gl.uniform1i(u.uIso!, this.iso ? 1 : 0);
     gl.uniform1i(u.uTiles!, 1);
     if (this.iso && this.tiles) {
@@ -818,7 +891,16 @@ export class AtollEngine {
   }
 
   private encodeSprites(now: number) {
-    if (this.visitors.length === 0 && this.decorations.length === 0) return;
+    this.steams = this.steams.filter((st) => now - st.start < STEAM_LIFE);
+    const { landmarks, ferries } = this.features;
+    if (
+      this.visitors.length === 0 &&
+      this.decorations.length === 0 &&
+      landmarks.length === 0 &&
+      ferries.length === 0 &&
+      this.steams.length === 0
+    )
+      return;
     const gl = this.gl;
     const p = this.sprite;
     const u = p.u;
@@ -832,44 +914,112 @@ export class AtollEngine {
     gl.uniform1f(u.uCellPx!, cell);
     gl.uniform1f(u.uNightness!, this.nightness);
     gl.uniform1f(u.uSpriteScale!, this.scale);
+    // The lighthouse beam lights water only, never a label's plate.
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.detail.tex);
+    gl.uniform1i(u.uDetail!, 0);
     const iso = this.iso;
     gl.uniform1i(u.uIso!, iso ? 1 : 0);
     const lift = this.spriteLift();
+    /** A sprite, or in the isometric view a model `z` points tall lifted onto what it stands on. */
     const draw = (
       x: number,
       y: number,
       heading: number,
       phase: number,
       half: number,
-      kind: VisitorKind | DecorationKind,
+      index: number,
+      z: number,
       alpha: number,
       scale = 1,
+      liftKind?: VisitorKind | DecorationKind,
     ) => {
-      const z = iso ? (ISO_MODEL_HEIGHT[kind] ?? 0) : 0;
       // Models need more pixel-art cells than flat sprites to read as 3D.
       const modelScale = (pixel ? 1.9 : 1.3) * scale;
-      const up = z > 0 ? lift(x, y, kind) : 0;
+      const up = z > 0 && liftKind ? lift(x, y, liftKind) : 0;
       gl.uniform2f(u.uCenter!, snap(x * this.scale), snap((y - up) * this.scale));
+      // Flat sprites (bridges, steam) keep their screen heading; models turn in the world.
       gl.uniform1f(u.uHeading!, z > 0 ? worldHeading(heading) : heading);
       gl.uniform1f(u.uPhase!, phase);
       gl.uniform1f(u.uHalf!, (z > 0 ? (half + z) * modelScale : half) * this.scale);
       gl.uniform1f(u.uModelScale!, modelScale);
-      gl.uniform1i(u.uKind!, SPRITE_INDEX[kind]);
+      gl.uniform1i(u.uKind!, index);
       gl.uniform1f(u.uZTop!, z);
       gl.uniform1f(u.uAlpha!, alpha);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
+    const modelHeight = (kind: VisitorKind | DecorationKind) =>
+      iso ? (ISO_MODEL_HEIGHT[kind] ?? 0) : 0;
+    const t = this.reducedMotion ? 0 : now;
     const sprites: { y: number; paint: () => void }[] = [];
     // Scenery first, so visitors pass over it; in the isometric view, back to front.
     for (const d of this.decorations) {
       const sways = d.kind === "palm" || d.kind === "reed";
-      const t = this.reducedMotion ? 0 : now;
       const phase = sways ? (pixel ? Math.floor((t + d.phase) * 4) / 4 : t + d.phase) : d.phase;
       const half = DECORATION_SIZE[d.kind] * d.scale * 1.5 * (pixel ? 1.4 : 1);
       const rotation = ROTATES[d.kind] ? d.rotation : 0;
       sprites.push({
         y: d.y,
-        paint: () => draw(d.x, d.y, rotation, phase, half, d.kind, 1, d.scale),
+        paint: () =>
+          draw(
+            d.x,
+            d.y,
+            rotation,
+            phase,
+            half,
+            SPRITE_INDEX[d.kind],
+            modelHeight(d.kind),
+            1,
+            d.scale,
+            d.kind,
+          ),
+      });
+    }
+    // Landmarks: scenery that belongs to an item, then the boats and steam that move.
+    const beam = !iso && this.nightness > 0.15;
+    for (const l of landmarks) {
+      let { x, y } = l;
+      const arrived =
+        l.kind === "bottle" && l.itemId ? this.bottleArrivals.get(l.itemId) : undefined;
+      if (arrived !== undefined) {
+        const k = (1 - Math.min(1, (now - arrived) / BOTTLE_DRIFT)) ** 3;
+        x += Math.cos(l.heading) * 140 * k;
+        y += Math.sin(l.heading) * 140 * k;
+      }
+      const sways = l.kind === "lighthouse" || l.kind === "volcano" || l.kind === "bottle";
+      const phase = sways ? (pixel ? Math.floor((t + l.phase) * 4) / 4 : t + l.phase) : l.phase;
+      // Bridges and stones keep the line they were laid on; the rest stand upright.
+      const heading = l.kind === "bridge" || l.kind === "stone" ? l.heading : 0;
+      // The side-view lighthouse and volcano stand taller than their footprint;
+      // at night the lighthouse's quad grows to hold the beam's sweep.
+      const reach =
+        l.kind === "lighthouse" ? 28 : l.kind === "volcano" ? 34 : LANDMARK_SIZE[l.kind] * 1.5;
+      const half = l.kind === "lighthouse" && beam ? 96 : reach * (pixel ? 1.4 : 1);
+      const z = iso ? LANDMARK_ISO_HEIGHT[l.kind] : 0;
+      sprites.push({
+        y,
+        paint: () => draw(x, y, heading, phase, half, LANDMARK_SPRITE[l.kind], z, 1),
+      });
+    }
+    for (const route of ferries) {
+      const f = ferryPosition(route, t);
+      const heading = pixel ? Math.round(f.heading / (Math.PI / 4)) * (Math.PI / 4) : f.heading;
+      const phase = pixel ? Math.floor(t * 8) / 8 : t;
+      const half = LANDMARK_SIZE.ferry * (pixel ? 1.4 : 1);
+      const z = iso ? LANDMARK_ISO_HEIGHT.ferry : 0;
+      sprites.push({
+        y: f.y,
+        paint: () => draw(f.x, f.y, heading, phase, half, LANDMARK_SPRITE.ferry, z, 1),
+      });
+    }
+    for (const st of this.steams) {
+      const age = now - st.start;
+      const phase = pixel ? Math.floor(age * 8) / 8 : age;
+      const half = LANDMARK_SIZE.steam * (pixel ? 1.4 : 1);
+      sprites.push({
+        y: Number.POSITIVE_INFINITY,
+        paint: () =>
+          draw(st.x, st.y, 0, phase, half, LANDMARK_SPRITE.steam, 0, 1 - age / STEAM_LIFE),
       });
     }
     for (const v of this.visitors) {
@@ -879,9 +1029,22 @@ export class AtollEngine {
       const alpha = pixel ? (this.visitorFade >= 0.5 ? 1 : 0) : this.visitorFade;
       sprites.push({
         y: iso ? v.y : Number.POSITIVE_INFINITY,
-        paint: () => draw(v.x, v.y, heading, phase, half, v.kind, alpha),
+        paint: () =>
+          draw(
+            v.x,
+            v.y,
+            heading,
+            phase,
+            half,
+            SPRITE_INDEX[v.kind],
+            modelHeight(v.kind),
+            alpha,
+            1,
+            v.kind,
+          ),
       });
     }
+    // Back to front in the isometric view; flat, landmarks keep scenery's order under visitors.
     if (iso) sprites.sort((a, b) => a.y - b.y);
     for (const s of sprites) s.paint();
     gl.disable(gl.BLEND);
