@@ -12,6 +12,8 @@ final class CursorTracker {
     private var monitors: [Any] = []
     private var activation: NSObjectProtocol?
     private var lastMove: Double = 0
+    private var pendingTarget: Int64?
+    private var pendingMove: Task<Void, Never>?
     private var lastRipple: (point: CGPoint, time: Double, screen: UUID)?
     private var activeScreen: UUID?
     private var windows: [Int64: WindowInfo] = [:]
@@ -56,6 +58,9 @@ final class CursorTracker {
         monitors.removeAll()
         if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
         activation = nil
+        pendingMove?.cancel()
+        pendingMove = nil
+        pendingTarget = nil
         revealed = false
         clearCursor()
     }
@@ -118,8 +123,25 @@ final class CursorTracker {
     }
 
     private func moved(target: Int64) {
+        // Coalesce bursts without dropping the last move or desktop exit.
+        let delay = lastMove + 1.0 / 30 - CACurrentMediaTime()
+        if delay <= 0, pendingMove == nil {
+            updateCursor(target: target)
+            return
+        }
+        pendingTarget = target
+        guard pendingMove == nil else { return }
+        pendingMove = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, let target = self.pendingTarget else { return }
+            self.pendingMove = nil
+            self.pendingTarget = nil
+            self.updateCursor(target: target)
+        }
+    }
+
+    private func updateCursor(target: Int64) {
         let now = CACurrentMediaTime()
-        guard now - lastMove > 1.0 / 30 else { return }
         lastMove = now
         guard canReact, overDesktop(target), let (host, local) = locate() else {
             clearCursor()

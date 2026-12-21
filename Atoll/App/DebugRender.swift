@@ -6,7 +6,7 @@ import SwiftUI
 /// Developer tool: renders a recorded Finder reply without touching Finder or
 /// the desktop, for checking shaders and themes.
 ///
-///     Atoll.app/Contents/MacOS/Atoll --render <fixture.json> <out-dir> [theme-id ...] [--outlines] [--named] [--smooth] [--iso]
+///     Atoll.app/Contents/MacOS/Atoll --render <fixture.json> <out-dir> [theme-id ...] [--outlines] [--named] [--smooth] [--iso] [--time HH:MM] [--now seconds]
 ///
 /// Uses the running example's display: 1512 × 982 pt at 2×.
 @MainActor
@@ -17,7 +17,7 @@ enum DebugRender {
         let fixture = URL(fileURLWithPath: args[i + 1])
         let outDir = URL(fileURLWithPath: args[i + 2])
         let flags = Set(args.filter { $0.hasPrefix("--") })
-        let requested = args.dropFirst(i + 3).filter { !$0.hasPrefix("--") && !$0.contains(":") }
+        let requested = args.dropFirst(i + 3).filter { !$0.hasPrefix("--") && !$0.contains(":") && Double($0) == nil }
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
         guard let data = try? Data(contentsOf: fixture),
@@ -39,6 +39,9 @@ enum DebugRender {
             if parts.count == 2 { minutes = parts[0] * 60 + parts[1] }
         }
         let light = lighting(minutes: minutes, dayOfYear: 172)
+        // --now <seconds since 1970> judges file age (moss, bottles) at that moment.
+        var clock: Date?
+        if let n = args.firstIndex(of: "--now"), args.count > n + 1, let v = Double(args[n + 1]) { clock = Date(timeIntervalSince1970: v) }
         for theme in themes {
             do {
                 var settings = ThemeSettings.defaults
@@ -48,6 +51,7 @@ enum DebugRender {
                 scene.lighting = light
                 scene.namedIslands = flags.contains("--named")
                 scene.drawPlaceholders = true
+                scene.clockNow = clock
                 var renderTime = 12.0
                 if flags.contains("--ripple") {
                     // The last item has just landed: render 0.35 s into its transition.

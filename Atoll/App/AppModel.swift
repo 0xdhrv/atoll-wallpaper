@@ -15,7 +15,9 @@ let log = Logger(subsystem: "app.atoll.Atoll", category: "sync")
 final class AppModel {
     // MARK: Observed state
 
-    let themes: [ThemeDefinition]
+    private(set) var themes: [ThemeDefinition]
+    /// Scenes that came from the user's folder rather than the app.
+    private(set) var userThemeIDs: Set<String> = []
     private(set) var activeThemeID: String
     /// Theme shown in the settings side panel (Preview changes only this).
     var panelThemeID: String
@@ -54,6 +56,16 @@ final class AppModel {
     var visitorsEnabled: Bool { didSet { store.set(visitorsEnabled, "visitors"); updatePolicy() } }
     var mirrorEnabled: Bool { didSet { store.set(mirrorEnabled, "mirror"); mirrorChanged(oldValue) } }
     var namedIslands: Bool { didSet { store.set(namedIslands, "namedIslands"); applyOptions() } }
+    /// Shore scenes read the desktop: landmarks by kind, bridges, ferries, bottles, moss and swell.
+    var desktopDetails: Bool {
+        didSet {
+            guard desktopDetails != oldValue else { return }
+            store.set(desktopDetails, "desktopDetails")
+            applyOptions()
+            refreshThumbnails()
+            scheduleMirror()
+        }
+    }
     var randomMode: Bool { didSet { store.set(randomMode, "randomMode"); scheduleRandom() } }
     /// Isometric view for every scene: raised islands, clouds and trees, and modelled visitors.
     var isometric: Bool {
@@ -123,6 +135,8 @@ final class AppModel {
         visitorsEnabled = store.bool("visitors", default: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         mirrorEnabled = store.bool("mirror", default: false)
         namedIslands = store.bool("namedIslands", default: false)
+        desktopDetails = store.bool("desktopDetails", default: true)
+        userThemeIDs = ThemeStore.userIDs()
         randomMode = store.bool("randomMode", default: false)
         isometric = store.bool("isometric", default: false)
         randomInterval = store.randomInterval
@@ -368,6 +382,7 @@ final class AppModel {
         let scene = TerrainScene(screen: geometry, theme: theme, palette: palette(for: theme), settings: settings(for: theme.id))
         scene.lighting = lighting
         scene.namedIslands = namedIslands
+        scene.desktopDetails = desktopDetails
         return scene
     }
 
@@ -381,6 +396,7 @@ final class AppModel {
         scene.lighting = light
         scene.drawPlaceholders = placeholders
         scene.namedIslands = namedIslands && !placeholders
+        scene.desktopDetails = desktopDetails
         if let layout {
             let rects = iconRects(layout: layout, screen: geometry, measure: Self.measure)
             scene.setRects(rects, items: layout.items, now: CACurrentMediaTime(), animate: false)
@@ -494,6 +510,7 @@ final class AppModel {
     private func applyOptions() {
         hosts.forEach { host in
             host.renderer.scene.namedIslands = namedIslands
+            host.renderer.scene.desktopDetails = desktopDetails
             host.renderer.requestFrame()
         }
     }
@@ -682,6 +699,72 @@ final class AppModel {
         let pool = themes.filter { ($0.priority == "P0" || $0.priority == "P1") && $0.id != activeThemeID }
         guard let next = pool.randomElement() else { return }
         selectTheme(next.id)
+    }
+
+    // MARK: - Shared scenes
+
+    /// Re-reads the bundled and user scenes, keeping the active one when it still exists.
+    func reloadThemes(select id: String? = nil) {
+        themes = ThemeStore.load()
+        userThemeIDs = ThemeStore.userIDs()
+        for t in themes where themeSettings[t.id] == nil { themeSettings[t.id] = store.settings(for: t.id) }
+        let target = id ?? activeThemeID
+        let next = themes.first { $0.id == target }?.id ?? themes.first?.id ?? "beach"
+        panelThemeID = next
+        if next != activeThemeID {
+            activeThemeID = next
+            store.activeThemeID = next
+        }
+        applyTheme(crossfade: reduceMotion ? 0.15 : 0.8)
+        refreshThumbnails()
+        scheduleMirror()
+    }
+
+    func openScenesFolder() {
+        try? FileManager.default.createDirectory(at: ThemeStore.userDirectory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(ThemeStore.userDirectory)
+    }
+
+    /// Copies an atoll://scene link that adds this scene on another Mac.
+    func copyShareLink(themeID: String) {
+        guard let url = encodeSceneLink(theme(themeID)) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+    }
+
+    /// atoll://scene?c=… from the Scene Lab or a friend: asks, then saves and shows it.
+    func openSceneLink(_ url: URL) {
+        NSApp.activate(ignoringOtherApps: true)
+        switch decodeSceneLink(url) {
+        case let .failure(error):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "This scene link can't be added"
+            switch error {
+            case .notASceneLink, .unreadable: alert.informativeText = "The link is incomplete or damaged."
+            case .badID: alert.informativeText = "Its id must use lowercase letters, digits and dashes only."
+            case let .illegible(contrast):
+                alert.informativeText = String(format: "Filenames would be hard to read on it: its sand reaches %.1f:1 against white labels, and Atoll needs 4.5:1.", contrast)
+            }
+            alert.runModal()
+        case let .success(theme):
+            let alert = NSAlert()
+            alert.messageText = "Add the scene “\(theme.name)”?"
+            var info = "It's saved to Application Support › Atoll › Themes, where you can remove it later."
+            if themes.contains(where: { $0.id == theme.id }) {
+                info = "It replaces the scene with the same id, “\(self.theme(theme.id).name)”. " + info
+            }
+            alert.informativeText = info
+            alert.addButton(withTitle: "Add and Show")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            do {
+                try ThemeStore.save(theme)
+                reloadThemes(select: theme.id)
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
     }
 
     // MARK: - Play mode (FR-18)

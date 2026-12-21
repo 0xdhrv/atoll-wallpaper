@@ -52,6 +52,10 @@ targets:
         LSMinimumSystemVersion: "14.0"
         LSApplicationCategoryType: public.app-category.utilities
         NSAppleEventsUsageDescription: Atoll reads the positions of your desktop icons to draw land around them.
+        # atoll://scene?c=… adds a scene shared from the Scene Lab or another Mac.
+        CFBundleURLTypes:
+          - CFBundleURLName: app.atoll.scene
+            CFBundleURLSchemes: [atoll]
         NSHumanReadableCopyright: "© 2026 Dhruv Suthar"
     entitlements:
       path: Atoll/Resources/Atoll.entitlements

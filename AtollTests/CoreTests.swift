@@ -314,6 +314,18 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(rejected, ["bad"])
     }
 
+    func testFirstFileWithAnIDWins() throws {
+        let dir = repoRoot.appendingPathComponent("Atoll/Themes")
+        let shipped = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }.map { try Data(contentsOf: $0) }
+        let mine = """
+        {"id":"beach","name":"Zz My Beach","generator":"shore","priority":"P2","palette":{"plate":"#7A4E3A","edge":"#E0A878","line":"#FFF3E6","near":"#F2B880","far":"#C8566B","accent":"#FFFFFF","shadow":"#5A2338"}}
+        """
+        let themes = loadThemes([Data(mine.utf8)] + shipped).themes
+        XCTAssertEqual(themes.count, 16)
+        XCTAssertEqual(themes.filter { $0.id == "beach" }.map(\.name), ["Zz My Beach"])
+    }
+
     func testSettingsSchema() throws {
         let themes = try shippedThemes()
         let beach = themes.first { $0.id == "beach" }!

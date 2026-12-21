@@ -81,6 +81,17 @@ struct CompositeUniforms {
     var isoPad: Float = 0
     var origin: SIMD2<Float> = .zero
     var tileN: SIMD2<Float> = .zero
+    /// Whitecaps and taller waves on a crowded desktop, 0...1.
+    var swell: Float = 0
+    var mossCount: UInt32 = 0
+}
+
+/// One old item's island for the moss on its sand.
+struct MossGPU {
+    var center: SIMD2<Float>
+    var halfSize: SIMD2<Float>
+    var amount: Float
+    var reach: Float
 }
 
 struct RippleGPU {
@@ -197,6 +208,20 @@ extension DecorationKind {
         switch self {
         case .cactus, .palm, .reed: return false
         default: return true
+        }
+    }
+}
+
+extension LandmarkKind {
+    var gpuIndex: UInt32 {
+        switch self {
+        case .lighthouse: return 26
+        case .volcano: return 27
+        case .stone: return 28
+        case .bridge: return 29
+        case .ferry: return 30
+        case .bottle: return 31
+        case .steam: return 32
         }
     }
 }

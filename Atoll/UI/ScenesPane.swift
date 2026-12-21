@@ -32,8 +32,16 @@ struct ScenesPane: View {
                 }
             }
             Section {
+                HStack {
+                    Button("Copy Share Link") { model.copyShareLink(themeID: model.activeThemeID) }
+                        .help("Copies an atoll:// link that adds \(model.activeTheme.name) to Atoll on another Mac.")
+                    Button("Open Scenes Folder") { model.openScenesFolder() }
+                    Button("Reload Scenes") { model.reloadThemes() }
+                }
+            } header: {
+                Text("Your scenes")
             } footer: {
-                Text("Press 1–9 to switch to the first nine scenes while this window is in front. Right-click a scene to customize it.")
+                Text("Scenes in the folder and from atoll:// links appear here; the Scene Lab writes the same files. Press 1–9 to switch to the first nine scenes while this window is in front. Right-click a scene to customize it.")
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

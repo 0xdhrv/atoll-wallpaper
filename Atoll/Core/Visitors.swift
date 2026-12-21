@@ -11,6 +11,7 @@ public struct Visitor: Hashable, Sendable {
     public var phase: Double
     /// Dropped in for a while rather than living in the scene.
     public var isGuest = false
+    public var resting = false
 
     public init(kind: VisitorKind, position: CGPoint, heading: Double, phase: Double = 0) {
         self.kind = kind
@@ -76,44 +77,96 @@ func isAllowed(_ p: CGPoint, rects: [CGRect], scale: Double, field: FieldSampler
         && distanceToRects(p, rects: rects, scale: scale) > VisitorRules.iconClearance + margin
 }
 
-/// Advances one visitor: a wander force plus a push away from land. A step
-/// that would leave open space is refused and the visitor turns instead.
+/// Steer once per frame, so the cursor and nearby obstacles can't turn a
+/// visitor independently in opposite directions.
 public func stepVisitor(
     _ v: Visitor, dt: Double, bounds: CGRect, rects: [CGRect], scale: Double,
-    field: FieldSampler, rng: inout SplitMix64
+    field: FieldSampler, rng: inout SplitMix64, cursor: CGPoint? = nil
 ) -> Visitor {
     var v = v
     v.phase += dt
-    // Wander.
-    v.heading += Double.random(in: -0.6...0.6, using: &rng) * dt
+    let p = v.position
+    var goal = v.heading + Double.random(in: -0.15...0.15, using: &rng)
+    var speed = v.speed
+    var edgeRange = 48.0
+    if let cursor {
+        let dx = Double(cursor.x - p.x), dy = Double(cursor.y - p.y)
+        let d = hypot(dx, dy) / scale
+        if v.kind == .cat {
+            // Keep a little slack so small cursor movements don't restart a resting cat.
+            v.resting = d <= (v.resting ? 36 : 30)
+            if v.resting { return v }
+            let chase = min(1, max(0, (260 - d) / 40))
+            goal += angleDelta(from: goal, to: atan2(dy, dx)) * chase
+            speed *= min(1, (d - 28) / 16)
+            // Leave enough room to catch a cursor right in the corner.
+            edgeRange -= 32 * chase
+        } else if d > 0, d < 90 {
+            goal += angleDelta(from: goal, to: atan2(-dy, -dx)) * (1 - d / 90)
+        }
+    } else {
+        v.resting = false
+    }
 
-    // Push away from the field's gradient when land is near.
-    let here = field(v.position)
-    if here < VisitorRules.openWater + 60 {
+    // Both edges contribute in a corner. Include icon clearance in the same
+    // distance field as the coast, so we steer before a step is refused.
+    func pressure(_ distance: Double, range: Double) -> Double {
+        // In tight channels the nearest wall must outweigh the far one.
+        max(0, 1 - distance / range) * (1 + max(0, 1 - distance / 8))
+    }
+    func edge(_ pixels: CGFloat) -> Double { pressure(Double(pixels) / scale, range: edgeRange) }
+    var nx = edge(p.x - bounds.minX) - edge(bounds.maxX - p.x)
+    var ny = edge(p.y - bounds.minY) - edge(bounds.maxY - p.y)
+    func clearance(_ point: CGPoint) -> Double {
+        min(field(point) - VisitorRules.openWater,
+            distanceToRects(point, rects: rects, scale: scale) - VisitorRules.iconClearance)
+    }
+    let here = clearance(p)
+    if here < 60 {
         let e = 4 * scale
-        let gx = field(CGPoint(x: v.position.x + e, y: v.position.y)) - field(CGPoint(x: v.position.x - e, y: v.position.y))
-        let gy = field(CGPoint(x: v.position.x, y: v.position.y + e)) - field(CGPoint(x: v.position.x, y: v.position.y - e))
-        if gx != 0 || gy != 0 {
-            let away = atan2(gy, gx)
-            let strength = min(1, (VisitorRules.openWater + 60 - here) / 60) * 2.5 * dt
-            v.heading += angleDelta(from: v.heading, to: away) * strength
+        let gx = clearance(CGPoint(x: p.x + e, y: p.y)) - clearance(CGPoint(x: p.x - e, y: p.y))
+        let gy = clearance(CGPoint(x: p.x, y: p.y + e)) - clearance(CGPoint(x: p.x, y: p.y - e))
+        let length = hypot(gx, gy)
+        if length > 0 {
+            let weight = pressure(max(0, here), range: 60) / length
+            nx += gx * weight
+            ny += gy * weight
         }
     }
-    // Keep off the screen edges.
-    let margin = 30 * scale
-    let c = CGPoint(x: bounds.midX, y: bounds.midY)
-    if v.position.x < bounds.minX + margin || v.position.x > bounds.maxX - margin
-        || v.position.y < bounds.minY + margin || v.position.y > bounds.maxY - margin {
-        let toward = atan2(Double(c.y - v.position.y), Double(c.x - v.position.x))
-        v.heading += angleDelta(from: v.heading, to: toward) * min(1, 2 * dt)
-    }
 
-    let step = v.speed * scale * dt
-    let next = CGPoint(x: v.position.x + cos(v.heading) * step, y: v.position.y + sin(v.heading) * step)
-    if bounds.contains(next), isAllowed(next, rects: rects, scale: scale, field: field) {
+    // Narrow the safe range of headings toward the tangent. When facing a
+    // wall head-on, keep the current side rather than flipping at ±π.
+    let strength = hypot(nx, ny)
+    if strength > 0 {
+        let inward = atan2(ny, nx)
+        let limit = Double.pi * max(0.15, 1 - 0.65 * strength)
+        let offset = angleDelta(from: inward, to: goal)
+        if abs(offset) > limit {
+            let side = abs(offset) > 0.75 * .pi ? angleDelta(from: inward, to: v.heading) : offset
+            goal = inward + (side < 0 ? -limit : limit)
+        }
+    }
+    let turn = angleDelta(from: v.heading, to: goal) * (1 - exp(-4 * dt))
+    let maxTurn = 3.5 * dt
+    v.heading += max(-maxTurn, min(maxTurn, turn))
+
+    let step = speed * scale * dt
+    let next = CGPoint(x: p.x + cos(v.heading) * step, y: p.y + sin(v.heading) * step)
+    // Play mode can leave a visitor inside the buffer. Let it work its way out.
+    func canMove(_ point: CGPoint) -> Bool {
+        bounds.contains(point) && clearance(point) > min(0, here)
+    }
+    if canMove(next) {
         v.position = next
     } else {
-        v.heading += .pi * 0.5 + Double.random(in: 0...0.5, using: &rng)
+        // Keep the unblocked component while turning in a narrow passage.
+        let horizontal = CGPoint(x: next.x, y: p.y)
+        let vertical = CGPoint(x: p.x, y: next.y)
+        if next.x != p.x, canMove(horizontal) {
+            v.position = horizontal
+        } else if next.y != p.y, canMove(vertical) {
+            v.position = vertical
+        }
     }
     return v
 }

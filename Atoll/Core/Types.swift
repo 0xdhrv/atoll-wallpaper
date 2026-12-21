@@ -17,12 +17,15 @@ public struct DesktopItem: Codable, Hashable, Sendable {
     /// Centre of the icon image, in global points: origin at the top-left of
     /// the main display, y pointing down.
     public var globalCenter: CGPoint
+    /// Finder's `modification date`, when it answered one.
+    public var modified: Date?
 
-    public init(name: String, displayName: String? = nil, kind: ItemKind, globalCenter: CGPoint) {
+    public init(name: String, displayName: String? = nil, kind: ItemKind, globalCenter: CGPoint, modified: Date? = nil) {
         self.name = name
         self.displayName = displayName ?? name
         self.kind = kind
         self.globalCenter = globalCenter
+        self.modified = modified
     }
 
     /// Identity across reads. Disks and files can share a name, so the kind is part of it.

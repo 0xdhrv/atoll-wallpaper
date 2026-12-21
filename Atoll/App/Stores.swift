@@ -4,19 +4,45 @@ import AtollCore
 // MARK: - Themes
 
 enum ThemeStore {
-    /// Loads Themes/*.json from the bundle. Themes whose plate fails 4.5:1
-    /// against white label text are refused and never listed.
+    /// Scenes the user added: from a share link, the Scene Lab, or by hand.
+    static var userDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Atoll/Themes", isDirectory: true)
+    }
+
+    /// Ids of the scenes in the user's folder.
+    static func userIDs() -> Set<String> {
+        Set(userFiles().compactMap { try? JSONDecoder().decode(ThemeDefinition.self, from: Data(contentsOf: $0)).id })
+    }
+
+    private static func userFiles() -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: userDirectory, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "json" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// Writes a scene to the user's folder as `<id>.json`.
+    @discardableResult
+    static func save(_ theme: ThemeDefinition) throws -> URL {
+        try FileManager.default.createDirectory(at: userDirectory, withIntermediateDirectories: true)
+        let url = userDirectory.appendingPathComponent("\(theme.id).json")
+        try themeFileData(theme).write(to: url, options: .atomic)
+        return url
+    }
+
+    /// Loads the user's scenes, then Themes/*.json from the bundle. A user scene
+    /// with a built-in id replaces it. Themes whose plate fails 4.5:1 against
+    /// white label text are refused and never listed.
     static func load() -> [ThemeDefinition] {
-        var urls: [URL] = []
+        var urls: [URL] = userFiles()
         if let dir = Bundle.main.url(forResource: "Themes", withExtension: nil) {
-            urls = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            urls += (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         }
         urls += Bundle.main.urls(forResourcesWithExtension: "json", subdirectory: nil) ?? []
         let data = urls.filter { $0.pathExtension == "json" }.compactMap { try? Data(contentsOf: $0) }
         let (themes, rejected) = loadThemes(data)
         if !rejected.isEmpty { NSLog("Atoll: refused themes below 4.5:1 or unreadable: \(rejected)") }
-        var seen = Set<String>()
-        return themes.filter { seen.insert($0.id).inserted }
+        return themes
     }
 }
 

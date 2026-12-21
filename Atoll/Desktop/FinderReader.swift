@@ -81,6 +81,10 @@ actor FinderReader {
             let iconSize = try? get(property("lvis", of: viewOptions), deadline: deadline).int32Value
             let textSize = try? get(property("fsiz", of: viewOptions), deadline: deadline).int32Value
             let labelPos = (try? get(property("lpos", of: viewOptions), deadline: deadline)).map { fourCCString($0.enumCodeValue) }
+            // Modification dates are best effort too: moss and bottles go without them.
+            let modified = (try? get(property("asmo", of: items), deadline: deadline))?.listItems.map {
+                $0.dateValue?.timeIntervalSince1970 ?? 0
+            }
 
             return .success(FinderReply(
                 names: names,
@@ -90,7 +94,8 @@ actor FinderReader {
                 iconSize: iconSize.map(Int.init),
                 textSize: textSize.map(Int.init),
                 labelPosition: labelPos,
-                desktopHidden: DesktopVisibility.isHidden()
+                desktopHidden: DesktopVisibility.isHidden(),
+                modified: modified?.count == names.count ? modified : nil
             ))
         } catch let failure as ReadFailure {
             return .failure(failure)

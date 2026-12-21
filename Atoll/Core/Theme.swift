@@ -257,6 +257,9 @@ public func loadThemes(_ files: [Data]) -> (themes: [ThemeDefinition], rejected:
         }
         if theme.isLegible { themes.append(theme) } else { rejected.append(theme.id) }
     }
+    // The first file with an id wins, so a user's scene replaces a built-in one.
+    var seen = Set<String>()
+    themes = themes.filter { seen.insert($0.id).inserted }
     let order = ["P0": 0, "P1": 1, "P2": 2]
     themes.sort { (order[$0.priority] ?? 9, $0.name) < (order[$1.priority] ?? 9, $1.name) }
     return (themes, rejected)

@@ -18,10 +18,13 @@ public struct FinderReply: Codable, Hashable, Sendable {
     public var labelPosition: String?
     /// True when Finder hides the desktop (CreateDesktop false or Stage Manager).
     public var desktopHidden: Bool?
+    /// Modification dates as seconds since 1970, one per name; 0 when unknown. Best effort.
+    public var modified: [Double]?
 
     public init(
         names: [String], displayNames: [String]? = nil, classes: [String], positions: [[Double]],
-        iconSize: Int? = nil, textSize: Int? = nil, labelPosition: String? = nil, desktopHidden: Bool? = nil
+        iconSize: Int? = nil, textSize: Int? = nil, labelPosition: String? = nil, desktopHidden: Bool? = nil,
+        modified: [Double]? = nil
     ) {
         self.names = names
         self.displayNames = displayNames
@@ -31,6 +34,7 @@ public struct FinderReply: Codable, Hashable, Sendable {
         self.textSize = textSize
         self.labelPosition = labelPosition
         self.desktopHidden = desktopHidden
+        self.modified = modified
     }
 }
 
@@ -61,11 +65,13 @@ public func parseFinderReply(_ reply: FinderReply, readAt: Date) -> IconLayout {
         let pos = reply.positions[i]
         guard pos.count >= 2, pos[0].isFinite, pos[1].isFinite else { continue }
         let display = reply.displayNames.flatMap { i < $0.count ? $0[i] : nil }
+        let modified = reply.modified.flatMap { $0.count == reply.names.count && $0[i].isFinite && $0[i] > 0 ? $0[i] : nil }
         items.append(DesktopItem(
             name: reply.names[i],
             displayName: display,
             kind: itemKind(forClassCode: reply.classes[i]),
-            globalCenter: CGPoint(x: pos[0], y: pos[1])
+            globalCenter: CGPoint(x: pos[0], y: pos[1]),
+            modified: modified.map { Date(timeIntervalSince1970: $0) }
         ))
     }
     return IconLayout(items: items, options: options, readAt: readAt)
@@ -171,7 +177,7 @@ public struct StableHasher: Sendable {
     }
 }
 
-/// Stable hash of names, kinds, positions (to 0.5 pt) and view options. `readAt` is excluded.
+/// Stable hash of names, kinds, positions (to 0.5 pt), modification days and view options. `readAt` is excluded.
 public func layoutHash(_ layout: IconLayout) -> UInt64 {
     var h = StableHasher()
     h.combine(Int64(layout.options.iconSize * 2))
@@ -182,6 +188,8 @@ public func layoutHash(_ layout: IconLayout) -> UInt64 {
         h.combine(item.displayName)
         h.combine(Int64((item.globalCenter.x * 2).rounded()))
         h.combine(Int64((item.globalCenter.y * 2).rounded()))
+        // By the day: moss and bottles follow file age, not every save.
+        if let m = item.modified { h.combine(Int64((m.timeIntervalSince1970 / 86_400).rounded(.down))) }
     }
     return h.value
 }

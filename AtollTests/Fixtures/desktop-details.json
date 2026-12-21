@@ -1,0 +1,104 @@
+{
+  "names": [
+    "Macintosh HD",
+    "Figma.app",
+    "Projects",
+    "Projects alias",
+    "notes.md",
+    "Screenshot 2026-12-18 at 09.41.12.png",
+    "Archive",
+    "Taxes 2025.pdf",
+    "Terminal.app",
+    "Photos",
+    "moodboard.png"
+  ],
+  "displayNames": [
+    "Macintosh HD",
+    "Figma",
+    "Projects",
+    "Projects alias",
+    "notes.md",
+    "Screenshot 2026-12-18 at 09.41.12.png",
+    "Archive",
+    "Taxes 2025.pdf",
+    "Terminal",
+    "Photos",
+    "moodboard.png"
+  ],
+  "classes": [
+    "cdis",
+    "appf",
+    "cfol",
+    "alia",
+    "docf",
+    "docf",
+    "cfol",
+    "docf",
+    "appf",
+    "cfol",
+    "docf"
+  ],
+  "positions": [
+    [
+      1430,
+      100
+    ],
+    [
+      1100,
+      150
+    ],
+    [
+      700,
+      300
+    ],
+    [
+      985,
+      330
+    ],
+    [
+      420,
+      600
+    ],
+    [
+      1300,
+      780
+    ],
+    [
+      150,
+      140
+    ],
+    [
+      250,
+      140
+    ],
+    [
+      160,
+      830
+    ],
+    [
+      880,
+      700
+    ],
+    [
+      980,
+      720
+    ]
+  ],
+  "iconSize": 64,
+  "textSize": 12,
+  "labelPosition": "lbot",
+  "desktopHidden": false,
+  "modified": [
+    1797068000,
+    1797068000,
+    1796636000,
+    1796636000,
+    1728380000,
+    1797489200,
+    1762940000,
+    1780220000,
+    1794908000,
+    1796981600,
+    1796981600
+  ]
+}

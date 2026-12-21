@@ -53,6 +53,27 @@ final class TerrainScene {
     // Still scenery.
     private(set) var decorations: [Decoration] = []
 
+    // The desktop read into the scene (shore scenes): landmarks by item kind,
+    // bridges and ferries between islands, bottles, moss and swell.
+    var desktopDetails = true {
+        didSet {
+            guard oldValue != desktopDetails else { return }
+            recomputeParams()
+            placeScenery()
+        }
+    }
+    /// The clock the planner judges file age by. Nil is now; renders pin it.
+    var clockNow: Date?
+    private(set) var features: DesktopFeatures = .none
+    private var moss: [MossSource] = []
+    private var swell: Double = 0
+    /// Steam over land that has just surfaced.
+    private var steams: [(center: CGPoint, start: Double)] = []
+    /// Screenshots that arrived while running: their bottles drift in.
+    private var bottleArrivals: [String: Double] = [:]
+    static let steamLife = 2.6
+    static let bottleDrift = 8.0
+
     // Visitors
     private(set) var visitors: [Visitor] = []
     var visitorsAllowed = true
@@ -125,7 +146,10 @@ final class TerrainScene {
     /// New rects for this screen. With `animate`, land grows, sinks and slides
     /// over 600 ms; otherwise it jumps.
     func setRects(_ newRects: [IconRect], items: [DesktopItem], now: Double, animate: Bool) {
-        if animate { addRipples(old: rects, new: newRects, now: now) }
+        if animate {
+            addRipples(old: rects, new: newRects, now: now)
+            addArrivals(old: rects, new: newRects, items: items, now: now)
+        }
         rects = newRects
         self.items = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         itemCount = items.count
@@ -147,6 +171,7 @@ final class TerrainScene {
 
     /// Scatters the theme's decorations over the settled layout.
     func placeScenery() {
+        planFeatures()
         guard !theme.decorations.isEmpty else {
             decorations = []
             return
@@ -164,6 +189,50 @@ final class TerrainScene {
             field: surface(shapes),
             amplitude: params.windingAmplitude, seed: h.value
         )
+        let scale = Double(screen.scale)
+        let landmarks = features.landmarks
+        decorations.removeAll { d in
+            landmarks.contains { hypot(Double($0.position.x - d.position.x), Double($0.position.y - d.position.y)) < (d.kind.size + $0.kind.size + 4) * scale }
+        }
+    }
+
+    private var showsDesktopDetails: Bool { desktopDetails && theme.generator == .shore }
+
+    private func landmarkItems() -> [LandmarkItem] {
+        rects.compactMap { r in
+            guard let item = items[r.itemID] else { return nil }
+            return LandmarkItem(id: item.id, kind: item.kind, name: item.name, modified: item.modified, bounds: r.bounds)
+        }
+    }
+
+    /// Lighthouses, volcanoes, stones, bridges, ferries, bottles and moss for the settled layout.
+    private func planFeatures() {
+        guard showsDesktopDetails, !rects.isEmpty else {
+            features = .none
+            moss = []
+            return
+        }
+        let list = landmarkItems()
+        let now = clockNow ?? Date()
+        features = planDesktopFeatures(
+            items: list, bounds: CGRect(origin: .zero, size: pixelSize), scale: Double(screen.scale),
+            distance: params.distance, amplitude: params.windingAmplitude, field: surface(settledShapes()), now: now
+        )
+        // In the isometric view the plate sits on raised tiles: moss stays flat-only.
+        moss = iso ? [] : mossSources(items: list, now: now)
+    }
+
+    /// New land surfaces with steam; a new screenshot's bottle drifts in from open water.
+    private func addArrivals(old: [IconRect], new: [IconRect], items: [DesktopItem], now: Double) {
+        guard showsDesktopDetails else { return }
+        let had = Set(old.map(\.itemID))
+        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for r in new where !had.contains(r.itemID) {
+            steams.append((CGPoint(x: r.bounds.midX, y: r.image.minY), now))
+            if let item = byID[r.itemID], isScreenshot(name: item.name) { bottleArrivals[r.itemID] = now }
+        }
+        steams = Array(steams.filter { now - $0.start < Self.steamLife }.suffix(8))
+        bottleArrivals = bottleArrivals.filter { now - $0.value < Self.bottleDrift }
     }
 
     private func addRipples(old: [IconRect], new: [IconRect], now: Double) {
@@ -197,16 +266,20 @@ final class TerrainScene {
 
     func finishTransitions(now: Double) {
         ripples.removeAll()
+        steams.removeAll()
+        bottleArrivals.removeAll()
         animator.finishAll(now: now)
         needsBake = true
     }
 
     func isAnimating(at now: Double) -> Bool {
         animator.isAnimating(at: now) || ripples.contains { now - $0.start < $0.life }
+            || steams.contains { now - $0.start < Self.steamLife }
     }
 
     private func recomputeParams() {
         params = terrainParams(theme: theme, settings: settings, screen: screen, itemCount: itemCount)
+        swell = showsDesktopDetails ? clutterSwell(itemCount: itemCount) : 0
     }
 
     // MARK: - Textures
@@ -261,6 +334,14 @@ final class TerrainScene {
         }
         if gpuRipples.isEmpty { gpuRipples = [RippleGPU(center: .zero, age: 99, sign: 1, base: 0, speed: 0, life: 1, strength: 0)] }
         enc.setFragmentBytes(&gpuRipples, length: MemoryLayout<RippleGPU>.stride * gpuRipples.count, index: 1)
+        let scale = Double(screen.scale)
+        var gpuMoss = moss.map {
+            MossGPU(center: SIMD2(Float($0.center.x), Float($0.center.y)),
+                    halfSize: SIMD2(Float($0.halfSize.width), Float($0.halfSize.height)),
+                    amount: Float($0.amount), reach: Float(params.distance * scale))
+        }
+        if gpuMoss.isEmpty { gpuMoss = [MossGPU(center: .zero, halfSize: .zero, amount: 0, reach: 0)] }
+        enc.setFragmentBytes(&gpuMoss, length: MemoryLayout<MossGPU>.stride * gpuMoss.count, index: 2)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
         encodeVisitors(enc, time: time)
@@ -306,6 +387,8 @@ final class TerrainScene {
             cursor: SIMD2(Float(cursor?.x ?? -9999), Float(cursor?.y ?? -9999)),
             cursorActive: cursor == nil ? 0 : 1
         )
+        u.swell = Float(swell)
+        u.mossCount = UInt32(moss.count)
         if iso, let tilesTex {
             let grid = isoGrid()
             u.iso = 1
@@ -601,33 +684,12 @@ final class TerrainScene {
         let bounds = CGRect(origin: .zero, size: pixelSize)
         let rectBounds = rects.map(\.bounds)
         let scale = Double(screen.scale)
-        // Visitors turn away from a cursor that comes close. A cat does the
-        // opposite: it stalks the cursor from further off and sits once it
-        // has caught up.
-        var resting = Set<Int>()
-        if let cursor {
-            for i in visitors.indices {
-                let chases = visitors[i].kind == .cat
-                let reach = (chases ? 260 : 90) * scale
-                let dx = Double(visitors[i].position.x - cursor.x), dy = Double(visitors[i].position.y - cursor.y)
-                let d = hypot(dx, dy)
-                guard d < reach, d > 0 else { continue }
-                if chases, d < 30 * scale { resting.insert(i) }
-                let goal = chases ? atan2(-dy, -dx) : atan2(dy, dx)
-                var delta = (goal - visitors[i].heading).truncatingRemainder(dividingBy: 2 * .pi)
-                if delta > .pi { delta -= 2 * .pi }
-                if delta < -.pi { delta += 2 * .pi }
-                let pull = chases ? 4 * dt : 6 * dt * (1 - d / reach)
-                visitors[i].heading += delta * min(1, pull)
-            }
-        }
         for i in visitors.indices {
-            if resting.contains(i) {
-                visitors[i].phase += dt
-            } else if i == 0, let steer = steering {
+            if i == 0, let steer = steering {
                 visitors[i] = steerVisitor(visitors[i], steer: steer, dt: dt, bounds: bounds, rects: rectBounds, field: field)
             } else {
-                visitors[i] = stepVisitor(visitors[i], dt: dt, bounds: bounds, rects: rectBounds, scale: scale, field: field, rng: &visitorRng)
+                visitors[i] = stepVisitor(visitors[i], dt: dt, bounds: bounds, rects: rectBounds, scale: scale,
+                                          field: field, rng: &visitorRng, cursor: cursor)
             }
         }
     }
@@ -636,6 +698,7 @@ final class TerrainScene {
     private func steerVisitor(_ v: Visitor, steer: SIMD2<Double>, dt: Double, bounds: CGRect, rects: [CGRect], field: FieldSampler) -> Visitor {
         var v = v
         v.phase += dt
+        v.resting = false
         guard steer != .zero else { return v }
         v.heading = atan2(steer.y, steer.x)
         let step = v.speed * 3 * Double(screen.scale) * dt
@@ -651,7 +714,9 @@ final class TerrainScene {
     var pixelCellPixels: Float { Float(settings.pixelCell * Double(screen.scale)) }
 
     private func encodeVisitors(_ enc: MTLRenderCommandEncoder, time: Double) {
-        guard !visitors.isEmpty || !decorations.isEmpty else { return }
+        steams.removeAll { time - $0.start >= Self.steamLife }
+        guard !visitors.isEmpty || !decorations.isEmpty || !features.landmarks.isEmpty || !features.ferries.isEmpty || !steams.isEmpty
+        else { return }
         let cell = Double(pixelCellPixels)
         let pixel = cell >= 1.5
         let scale = Double(screen.scale)
@@ -673,7 +738,8 @@ final class TerrainScene {
             let modelScale = modelBase * size
             let up = lift(p, z, floats) * scale
             let c = snap(CGPoint(x: p.x, y: p.y - up))
-            return VisitorGPU(center: SIMD2(Float(c.x), Float(c.y)), heading: Float(isoWorldHeading(heading)), phase: Float(phase),
+            // Flat sprites (bridges, steam) keep their screen heading; models turn in the world.
+            return VisitorGPU(center: SIMD2(Float(c.x), Float(c.y)), heading: Float(z > 0 ? isoWorldHeading(heading) : heading), phase: Float(phase),
                               size: Float((half + z) * modelScale), kind: kind, scale: Float(scale), alpha: Float(alpha),
                               zTop: Float(z), modelScale: Float(modelScale))
         }
@@ -687,6 +753,49 @@ final class TerrainScene {
                              half: d.kind.size * d.scale * 1.5 * (pixel ? 1.4 : 1), kind: d.kind.gpuIndex,
                              z: d.kind.isoHeight, floats: false, size: d.scale, alpha: 1)
             return (Double(d.position.y), gpu)
+        }
+        // Landmarks: scenery that belongs to an item, then the boats and steam that move.
+        let night = lighting.nightness
+        let beam = !iso && night > 0.15
+        for l in features.landmarks {
+            var p = l.position
+            if l.kind == .bottle, let id = l.itemID, let arrived = bottleArrivals[id] {
+                let k = 1 - Easing.easeOut.apply((time - arrived) / Self.bottleDrift)
+                p = CGPoint(x: Double(p.x) + cos(l.heading) * 140 * scale * k, y: Double(p.y) + sin(l.heading) * 140 * scale * k)
+            }
+            let phase: Double
+            switch l.kind {
+            case .lighthouse, .volcano, .bottle: phase = pixel ? ((time + l.phase) * 4).rounded(.down) / 4 : time + l.phase
+            default: phase = l.phase
+            }
+            // Bridges and stones keep the line they were laid on; the rest stand upright.
+            let heading = l.kind == .bridge || l.kind == .stone ? l.heading : 0
+            // At night the quad grows to hold the beam's sweep.
+            // The side-view lighthouse roof and the volcano's smoke reach past 1.5 × size.
+            let reach: Double = switch l.kind {
+            case .lighthouse: 28
+            case .volcano: 36
+            default: l.kind.size * 1.5
+            }
+            let half = l.kind == .lighthouse && beam ? 96 : reach * (pixel ? 1.4 : 1)
+            let gpu = sprite(at: p, heading: heading, phase: phase, half: half, kind: l.kind.gpuIndex,
+                             z: l.kind.isoHeight, floats: false, size: 1, alpha: 1)
+            sprites.append((Double(p.y), gpu))
+        }
+        for route in features.ferries {
+            let (p, h) = route.position(at: time, scale: scale)
+            let heading = pixel ? (h / (.pi / 4)).rounded() * (.pi / 4) : h
+            let gpu = sprite(at: p, heading: heading, phase: pixel ? (time * 8).rounded(.down) / 8 : time,
+                             half: LandmarkKind.ferry.size * (pixel ? 1.4 : 1), kind: LandmarkKind.ferry.gpuIndex,
+                             z: LandmarkKind.ferry.isoHeight, floats: false, size: 1, alpha: 1)
+            sprites.append((Double(p.y), gpu))
+        }
+        for steam in steams {
+            let age = time - steam.start
+            let gpu = sprite(at: steam.center, heading: 0, phase: pixel ? (age * 8).rounded(.down) / 8 : age,
+                             half: LandmarkKind.steam.size * (pixel ? 1.4 : 1), kind: LandmarkKind.steam.gpuIndex,
+                             z: 0, floats: false, size: 1, alpha: 1 - age / Self.steamLife)
+            sprites.append((.infinity, gpu))
         }
         for v in visitors {
             // Snap to eight headings, like a sprite.
@@ -702,6 +811,8 @@ final class TerrainScene {
         var vu = VisitorUniforms(viewport: SIMD2(Float(pixelSize.width), Float(pixelSize.height)), cellPx: pixelCellPixels,
                                  nightness: Float(lighting.nightness), iso: iso ? 1 : 0)
         enc.setRenderPipelineState(ctx.visitors)
+        // The lighthouse beam lights water only, never a label's plate.
+        if let detailTex { enc.setFragmentTexture(detailTex, index: 0) }
         enc.setVertexBytes(&gpu, length: MemoryLayout<VisitorGPU>.stride * gpu.count, index: 0)
         enc.setVertexBytes(&vu, length: MemoryLayout<VisitorUniforms>.stride, index: 1)
         enc.setFragmentBytes(&vu, length: MemoryLayout<VisitorUniforms>.stride, index: 1)

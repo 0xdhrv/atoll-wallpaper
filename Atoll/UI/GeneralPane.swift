@@ -31,10 +31,11 @@ struct GeneralPane: View {
                 Toggle("Ripples and splashes under the cursor", isOn: $model.interactive)
                 Toggle("Ambient visitors", isOn: $model.visitorsEnabled)
                 Toggle("Name islands that hold one folder", isOn: $model.namedIslands)
+                Toggle("Read the desktop into island scenes", isOn: $model.desktopDetails)
             } header: {
                 Text("Desktop")
             } footer: {
-                Text("Clicks always go to Finder. Ripples only appear over open water or ground.")
+                Text("Clicks always go to Finder. Ripples only appear over open water or ground. Reading the desktop gives apps a lighthouse, disks a volcano and aliases stepping stones; close islands get bridges and far ones a ferry. Old files gather moss, new screenshots wash up in bottles, and a crowded desktop raises a swell.")
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

@@ -200,6 +200,16 @@ struct CompositeUniforms {
     float isoPad;
     float2 origin;     // world position of tile (0, 0), points
     float2 tileN;      // grid size, tiles
+    float swell;       // 0 calm ... 1 whitecaps: how crowded the desktop is
+    uint mossCount;
+};
+
+/// An old item's island: moss grows on its wet sand, never on the plate.
+struct MossGPU {
+    float2 center;   // pixels
+    float2 halfSize; // pixels
+    float amount;    // 0...1
+    float reach;     // coast distance, pixels
 };
 
 /// A ring of foam when land rises (+1) or sinks (-1).
@@ -309,12 +319,22 @@ static float3 shadeShore(thread const Shade& sh, constant CompositeUniforms& u) 
     }
 
     // Waves lapping towards the shore: crests travel from deep water inwards.
-    if (s < near + 20.0) {
-        float phase = (s + t * 7.0 + 4.0 * snoise(pt / 90.0)) / 16.0;
+    // A crowded desktop raises a swell: longer reach, faster, brighter crests.
+    float reach = near + 20.0 + 60.0 * u.swell;
+    if (s < reach) {
+        float phase = (s + t * (7.0 + 6.0 * u.swell) + 4.0 * snoise(pt / 90.0)) / (16.0 + 8.0 * u.swell);
         float crest = fract(phase);
-        float width = sh.pixel ? 0.12 : 0.08;
-        float wave = step(crest, width) * (1.0 - smoothstep(near * 0.5, near + 20.0, s)) * step(u.bandLine + 3.0, s);
-        c = mix(c, u.line.rgb, wave * 0.35);
+        float width = (sh.pixel ? 0.12 : 0.08) + 0.04 * u.swell;
+        float wave = step(crest, width) * (1.0 - smoothstep(mix(near * 0.5, near, u.swell), reach, s)) * step(u.bandLine + 3.0, s);
+        c = mix(c, u.line.rgb, wave * (0.35 + 0.25 * u.swell));
+    }
+
+    // Whitecaps out in open water, only when the swell is up.
+    if (u.swell > 0.01 && s > near + 10.0) {
+        float2 drift = pt + float2(t * 9.0, t * 4.0);
+        float n = snoise(drift / 34.0) * 0.6 + snoise(drift / 13.0) * 0.4;
+        float cap = edgeMask(-n, -(1.0 - 0.38 * u.swell), 0.06, sh);
+        c = mix(c, u.line.rgb, cap * 0.75 * smoothstep(near + 10.0, near + 40.0, s));
     }
 
     // Light on the water: a moon glade at night, a warm sun glint at golden hour.
@@ -652,12 +672,31 @@ static float3 shadeIso(Tiles tiles, thread Shade& sh, float2 spx, constant Compo
     return c;
 }
 
+/// Moss in patches on the wet sand of old items' islands. The plate stays clean.
+static float3 mossOver(float3 c, thread const Shade& sh, float2 spx, constant MossGPU* moss, constant CompositeUniforms& u) {
+    if (sh.s <= u.bandPlate || sh.s > 1.0) return c;
+    float w = 0.0;
+    for (uint i = 0; i < u.mossCount; i++) {
+        MossGPU m = moss[i];
+        float2 q = abs(spx - m.center) - m.halfSize;
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+        w = max(w, m.amount * (1.0 - smoothstep(m.reach * 1.05, m.reach * 1.5, d)));
+    }
+    if (w <= 0.0) return c;
+    float patch = fbm(sh.pt / 16.0) * 0.5 + 0.5;
+    float grown = edgeMask(patch, w * 0.85, 0.06, sh);
+    float3 green = mix(float3(0.34, 0.47, 0.22), u.shadow.rgb, 0.25);
+    float speck = step(0.8, hash21(floor(sh.pt / 3.0)));
+    return mix(c, mix(green, green * 0.8, speck), grown * 0.85);
+}
+
 fragment float4 compositeFragment(FullscreenOut in [[stage_in]],
                                   texture2d<half, access::read> detail [[texture(0)]],
                                   texture2d<float, access::sample> overlay [[texture(1)]],
                                   texture2d<float, access::read> tiles [[texture(2)]],
                                   constant CompositeUniforms& u [[buffer(0)]],
-                                  constant RippleGPU* ripples [[buffer(1)]]) {
+                                  constant RippleGPU* ripples [[buffer(1)]],
+                                  constant MossGPU* moss [[buffer(2)]]) {
     float2 px = in.position.xy;
     float cellPx = u.pixelCell * u.scale;
     Shade sh;
@@ -681,6 +720,7 @@ fragment float4 compositeFragment(FullscreenOut in [[stage_in]],
         c = fireflies(shadeClearing(sh, u), sh, spx, u);
     } else {
         c = shadeShore(sh, u);
+        if (u.mossCount > 0) c = mossOver(c, sh, spx, moss, u);
     }
 
     // Foam rings: expand when land rises, contract when it sinks. Water only.
@@ -772,6 +812,12 @@ static float sdSegment(float2 p, float2 a, float2 b) {
 
 static float4 over(float4 dst, float3 color, float d, bool pixel) {
     float a = pixel ? step(d, 0.0) : 1.0 - smoothstep(-0.5, 0.5, d);
+    return float4(mix(dst.rgb, color, a), max(dst.a, a));
+}
+
+/// `over` at partial opacity, for foam and shadows drawn on top of something already there.
+static float4 overA(float4 dst, float3 color, float d, bool pixel, float alpha) {
+    float a = (pixel ? step(d, 0.0) : 1.0 - smoothstep(-0.5, 0.5, d)) * alpha;
     return float4(mix(dst.rgb, color, a), max(dst.a, a));
 }
 
@@ -1095,6 +1141,57 @@ static float4 mYarn(float3 m, float ph) {
   return solid(wind < 0.25 ? col * 0.72 : col);
 }
 
+static float4 mLighthouse(float3 m, float ph, float night) {
+  float r = length(m.xy);
+  if (m.z <= 3.0) {
+    float a = atan2(m.y, m.x);
+    if (r <= 7.0 + 1.1 * sin(a * 3.0 + 1.3) + 0.7 * sin(a * 5.0)) return solid(m.z > 2.2 ? float3(0.62, 0.61, 0.58) : float3(0.47, 0.46, 0.44));
+    return NONE;
+  }
+  if (m.z <= 20.0 && r <= 3.3 - 0.045 * (m.z - 3.0)) return solid(fract((m.z - 3.0) / 4.4) < 0.5 ? float3(0.86, 0.22, 0.2) : float3(0.97, 0.96, 0.93));
+  if (m.z > 20.0 && m.z <= 21.0 && r <= 4.0) return solid(float3(0.2, 0.2, 0.24));
+  if (m.z > 21.0 && m.z <= 23.6 && r <= 2.2) return solid(mix(float3(0.98, 0.86, 0.45), float3(1.0, 0.95, 0.6) / 0.6, night));
+  if (m.z > 23.6 && m.z <= 26.0 && r <= 2.7 * (1.0 - (m.z - 23.6) / 2.4)) return solid(float3(0.72, 0.18, 0.17));
+  return NONE;
+}
+
+static float4 mVolcano(float3 m, float ph, float night) {
+  float a = atan2(m.y, m.x);
+  float r = length(m.xy);
+  float slope = 14.0 * (1.0 - m.z / 14.5) + 0.8 * sin(a * 4.0 + 0.7);
+  if (m.z > 14.0 || r > slope) return NONE;
+  if (m.z > 10.5 && r < 2.6) return solid(mix(float3(0.95, 0.42, 0.14), float3(1.0, 0.55, 0.2) / 0.6, night));
+  return solid(m.z > 9.0 ? float3(0.42, 0.33, 0.29) : (m.z > 4.0 ? float3(0.36, 0.29, 0.26) : float3(0.29, 0.25, 0.24)));
+}
+
+static float4 mStone(float3 m, float ph) {
+  if (m.z > 2.0 || !ell2(m.xy, float2(4.2, 3.2) * (1.0 - 0.25 * m.z / 2.0))) return NONE;
+  return solid(m.z > 1.4 ? float3(0.66, 0.65, 0.62) : float3(0.52, 0.52, 0.5));
+}
+
+static float4 mFerry(float3 m, float ph) {
+  m.z -= sin(ph * 1.4) * 0.25;
+  float2 h = m.xy - float2(-2.0, 0.0);
+  bool hull = (abs(h.x) <= 10.0 && abs(h.y) <= 5.0) || ell2(m.xy - float2(7.0, 0.0), float2(7.0, 5.0));
+  if (m.z <= 2.5 && hull) return solid(m.z > 1.8 ? float3(0.95, 0.94, 0.9) : float3(0.82, 0.24, 0.2));
+  if (m.z > 2.5 && m.z <= 6.0 && abs(m.x + 1.0) <= 5.0 && abs(m.y) <= 3.2) return solid(m.z > 5.4 ? float3(0.95, 0.94, 0.9) : float3(0.36, 0.56, 0.76));
+  if (m.z > 2.5 && m.z <= 9.0 && length(m.xy - float2(-6.5, 0.0)) <= 1.4) return solid(m.z > 7.6 ? float3(0.12) : float3(0.97, 0.78, 0.25));
+  return NONE;
+}
+
+static float4 mBottle(float3 m, float ph) {
+  m.z -= sin(ph * 2.0) * 0.3;
+  float tilt = sin(ph * 1.5) * 0.25;
+  float2 q = float2(m.x * cos(tilt) - m.y * sin(tilt), m.x * sin(tilt) + m.y * cos(tilt));
+  if (m.z > 3.6) return NONE;
+  if (q.x > 5.0 && q.x <= 7.8 && length(float2(q.y, m.z - 1.6)) < 0.9) return solid(q.x > 7.0 ? float3(0.6, 0.42, 0.25) : float3(0.55, 0.78, 0.62));
+  if (length(float3(q / float2(5.2, 2.1), (m.z - 1.6) / 1.7)) <= 1.0) {
+    if (abs(q.y) < 0.9 && abs(q.x) < 2.6 && m.z > 2.6) return solid(float3(0.96, 0.92, 0.8));
+    return solid(float3(0.52, 0.76, 0.6));
+  }
+  return NONE;
+}
+
 /** A model by sprite index, or a = -1 when it has no isometric model. */
 static float4 isoModel(int kind, float3 m, float ph, float night) {
   if (kind == 0) return mKayak(m, ph);
@@ -1120,13 +1217,24 @@ static float4 isoModel(int kind, float3 m, float ph, float night) {
   if (kind == 23) return mReeds(m, ph);
   if (kind == 24) return mYarn(m, ph);
   if (kind == 25) return NONE; // paw prints are only marks on the ground
+  if (kind == 26) return mLighthouse(m, ph, night);
+  if (kind == 27) return mVolcano(m, ph, night);
+  if (kind == 28) return mStone(m, ph);
+  if (kind == 30) return mFerry(m, ph);
+  if (kind == 31) return mBottle(m, ph);
   return float4(0.0, 0.0, 0.0, -1.0);
 }
 
 /** On the ground under a model: wakes, foam rings, shade. */
 static float4 isoGroundMark(int kind, float2 m, float ph) {
-  bool boat = kind == 0 || kind == 2 || kind == 4 || kind == 6;
+  bool boat = kind == 0 || kind == 2 || kind == 4 || kind == 6 || kind == 30;
   if (boat && m.x < -8.0 && m.x > -34.0 && abs(m.y) < 1.2 + (-8.0 - m.x) * 0.12) return float4(float3(1.0), 0.3);
+  if ((kind == 26 || kind == 27) && length(m) < (kind == 26 ? 10.0 : 17.0)) {
+    float a = atan2(m.y, m.x);
+    float r = kind == 26 ? 7.0 + 1.1 * sin(a * 3.0 + 1.3) : 14.0 + 0.8 * sin(a * 4.0 + 0.7);
+    if (length(m) < r + 2.0) return float4(float3(1.0), 0.45);
+  }
+  if (kind == 31 && abs(length(m) - 7.0 - sin(ph * 2.0) * 0.6) < 0.7) return float4(float3(1.0), 0.35);
   if ((kind == 16 || kind == 18) && length(m) < 13.0) {
     float a = atan2(m.y, m.x);
     float r = kind == 16 ? 7.0 + 1.3 * sin(a * 3.0) : 11.0 + 2.0 * sin(a * 4.0);
@@ -1177,7 +1285,14 @@ static float4 isoSprite(VisitorOut in, float2 px, bool pixel, float night) {
     return float4(mark.rgb, pixel ? step(0.01, mark.a) * mark.a : mark.a);
 }
 
-fragment float4 visitorFragment(VisitorOut in [[stage_in]], constant VisitorUniforms& vu [[buffer(1)]]) {
+static float sdBox2(float2 p, float2 h) {
+    float2 q = abs(p) - h;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+}
+
+fragment float4 visitorFragment(VisitorOut in [[stage_in]],
+                                constant VisitorUniforms& vu [[buffer(1)]],
+                                texture2d<half, access::read> detail [[texture(0)]]) {
     bool pixel = vu.cellPx >= 1.5;
     // Pixel art: sample at the centre of the screen-space cell, so sprites
     // share the terrain's pixel grid instead of rotating their own.
@@ -1461,6 +1576,124 @@ fragment float4 visitorFragment(VisitorOut in [[stage_in]], constant VisitorUnif
         }
         c = over(c, ink, d, pixel);
         c.a *= 0.38;
+        break;
+    }
+    case 26: { // lighthouse on a rock, seen from the side; at night two beams sweep the water
+        float night = smoothstep(0.15, 0.6, vu.nightness);
+        float glowDiv = 1.0 / (1.0 - 0.4 * vu.nightness);
+        if (night > 0.0 && vu.iso == 0) {
+            uint2 dp = uint2(clamp(in.position.xy, float2(0.0), float2(detail.get_width() - 1, detail.get_height() - 1)));
+            float water = smoothstep(4.0, 14.0, float(detail.read(dp).r));
+            float2 b = p - float2(0.0, -20.0);
+            float a = ph * 0.7;
+            float beam = 0.0;
+            for (int k = 0; k < 2; k++) {
+                float2 d = float2(cos(a + float(k) * 3.14159), sin(a + float(k) * 3.14159));
+                float t = dot(b, d), side = abs(dot(b, float2(-d.y, d.x)));
+                float cone = 1.0 - smoothstep(t * 0.1, t * 0.17 + 0.5, side);
+                beam = max(beam, step(3.0, t) * cone * (1.0 - smoothstep(30.0, 92.0, t)));
+            }
+            if (pixel) beam = step(0.5, beam) * 0.6;
+            c = float4(float3(1.0, 0.94, 0.7) * glowDiv, 0.36 * beam * water * night);
+        }
+        c = overA(c, float3(1.0), abs(sdEllipse(p - float2(0.0, 2.0), float2(11.5, 4.8))) - 0.7 - 0.3 * sin(ph * 1.7), pixel, 0.45);
+        c = overA(c, float3(0.0), sdSegment(p, float2(1.0, 1.0), float2(10.0, 6.0)) - 2.2, pixel, 0.2);
+        float rock = sdEllipse(p - float2(0.0, 1.0), float2(9.0, 4.0)) - 0.6 * sin(p.x * 1.3 + 1.0);
+        c = over(c, float3(0.44, 0.44, 0.42), rock, pixel);
+        c = over(c, float3(0.6, 0.59, 0.56), sdEllipse(p - float2(-1.5, -0.2), float2(5.5, 2.2)), pixel);
+        float k = clamp(-p.y / 17.0, 0.0, 1.0);
+        float tower = max(abs(p.y + 8.5) - 8.5, abs(p.x) - mix(3.4, 2.4, k));
+        float3 band = fract(-p.y / 5.5) < 0.5 ? float3(0.86, 0.22, 0.2) : float3(0.97, 0.96, 0.93);
+        c = over(c, band * (p.x > 1.0 ? 0.84 : 1.0), tower, pixel);
+        c = over(c, float3(0.2, 0.2, 0.24), max(abs(p.y + 17.8) - 0.8, abs(p.x) - 3.4), pixel);
+        c = over(c, mix(float3(0.98, 0.86, 0.45), float3(1.0, 0.95, 0.6) * glowDiv, night), max(abs(p.y + 20.0) - 1.4, abs(p.x) - 1.9), pixel);
+        float roof = max(max(p.y + 21.4, -(p.y + 24.6)), abs(p.x) - 2.7 * clamp((p.y + 24.6) / 3.2, 0.0, 1.0));
+        c = over(c, float3(0.72, 0.18, 0.17), roof, pixel);
+        break;
+    }
+    case 27: { // volcanic islet seen from the side, smoke drifting from the crater
+        float night = smoothstep(0.15, 0.6, vu.nightness);
+        float glowDiv = 1.0 / (1.0 - 0.4 * vu.nightness);
+        float3 lava = mix(float3(0.95, 0.42, 0.14), float3(1.0, 0.55, 0.2) * glowDiv, night);
+        c = overA(c, float3(1.0), abs(sdEllipse(p - float2(0.0, 3.0), float2(17.5, 6.6))) - 0.8 - 0.4 * sin(ph * 1.3), pixel, 0.45);
+        c = over(c, float3(0.27, 0.23, 0.22), sdEllipse(p - float2(0.0, 3.0), float2(15.5, 5.6)), pixel);
+        float k = clamp((3.0 - p.y) / 14.0, 0.0, 1.0);
+        float hw = mix(15.0, 4.6, k) + 0.6 * sin(p.y * 1.1 + 0.5);
+        float cone = max(abs(p.x) - hw, max(p.y - 3.0, -11.0 - p.y));
+        float3 rockCol = p.y > -2.0 ? float3(0.33, 0.27, 0.25) : float3(0.42, 0.33, 0.29);
+        c = over(c, rockCol * (p.x > 2.0 ? 0.82 : 1.0), cone, pixel);
+        c = over(c, lava, sdSegment(p, float2(0.8, -10.5), float2(2.6 + sin(p.y) * 0.5, -3.0)) - (pixel ? 0.9 : 0.6), pixel);
+        c = over(c, float3(0.15, 0.1, 0.09), sdEllipse(p - float2(0.0, -11.0), float2(4.6, 1.6)), pixel);
+        c = over(c, lava, sdEllipse(p - float2(0.0, -11.0), float2(3.0, 0.9)), pixel);
+        for (int i = 0; i < 3; i++) {
+            float age = fract(ph * 0.12 + float(i) / 3.0);
+            float2 o = float2(0.0, -13.0) + float2(5.0, -9.0) * age * 1.6 + float2(sin(ph * 0.8 + float(i) * 2.0) * 1.5, 0.0);
+            float d = length(p - o) - (2.0 + 4.0 * age);
+            float m = (pixel ? step(d, 0.0) : 1.0 - smoothstep(-0.8, 0.8, d)) * (1.0 - age) * 0.55;
+            c = float4(mix(c.rgb, float3(0.86, 0.86, 0.85), m), max(c.a, m));
+        }
+        break;
+    }
+    case 28: { // a stepping stone
+        float wob = 0.4 * sin(atan2(p.y, p.x) * 3.0 + ph);
+        c = over(c, float3(1.0), abs(sdEllipse(p, float2(5.4, 4.4)) - wob) - 0.5, pixel);
+        c.a *= 0.35;
+        c = over(c, float3(0.0), sdEllipse(p - float2(1.0, 1.0), float2(4.2, 3.2)) - wob, pixel);
+        c.a = min(c.a, 0.3);
+        c = over(c, float3(0.53, 0.53, 0.5), sdEllipse(p, float2(4.2, 3.2)) - wob, pixel);
+        c = over(c, float3(0.66, 0.65, 0.62), sdEllipse(p + float2(1.0, 0.9), float2(2.2, 1.6)), pixel);
+        break;
+    }
+    case 29: { // one span of a rope bridge, planks across
+        c = over(c, float3(0.0), sdBox2(p - float2(1.5, 2.5), float2(13.0, 4.6)), pixel);
+        c.a *= 0.22;
+        float deck = sdBox2(p, float2(13.0, 4.6));
+        // Pixel art gets wider planks, so the gaps survive the grid.
+        float period = pixel ? 4.5 : 3.0;
+        float plank = fract((p.x + 13.0) / period);
+        float tone = hash21(float2(floor((p.x + 13.0) / period) + ph * 9.0, 3.0));
+        float3 wood = mix(float3(0.56, 0.4, 0.24), float3(0.68, 0.5, 0.3), tone);
+        c = over(c, plank < (pixel ? 0.7 : 0.8) ? wood : float3(0.36, 0.25, 0.15), deck, pixel);
+        float rope = min(abs(p.y - 5.3), abs(p.y + 5.3)) - (pixel ? 0.7 : 0.45);
+        c = over(c, float3(0.86, 0.76, 0.56), max(rope, abs(p.x) - 13.0), pixel);
+        c = over(c, float3(0.3, 0.21, 0.13), min(length(p - float2(0.0, 5.3)), length(p + float2(0.0, 5.3))) - 1.1, pixel);
+        break;
+    }
+    case 30: { // ferry with its wake
+        c = over(c, float3(1.0), sdSegment(p, float2(-12.0, 0.0), float2(-40.0, 0.0)) - 2.0 - (p.x < -12.0 ? (-12.0 - p.x) * 0.14 : 0.0), pixel);
+        c.a *= 0.3;
+        float hull = min(sdBox2(p - float2(-2.0, 0.0), float2(10.0, 5.0)), sdEllipse(p - float2(7.0, 0.0), float2(7.0, 5.0)));
+        c = over(c, float3(0.82, 0.24, 0.2), hull, pixel);
+        c = over(c, float3(0.95, 0.94, 0.9), hull + 1.2, pixel);
+        c = over(c, float3(0.36, 0.56, 0.76), sdBox2(p - float2(-1.0, 0.0), float2(5.0, 3.2)), pixel);
+        c = over(c, float3(0.95, 0.94, 0.9), sdBox2(p - float2(-1.0, 0.0), float2(4.0, 2.2)), pixel);
+        c = over(c, float3(0.97, 0.78, 0.25), length(p - float2(-6.5, 0.0)) - 1.5, pixel);
+        c = over(c, float3(0.12), length(p - float2(-6.5, 0.0)) - 0.7, pixel);
+        break;
+    }
+    case 31: { // a bottle with a message, rocking
+        c = overA(c, float3(1.0), abs(length(p) - 10.5 - sin(ph * 2.0) * 0.8) - 0.7, pixel, 0.35);
+        float tilt = sin(ph * 1.5) * 0.25;
+        float2 q = float2(p.x * cos(tilt) - p.y * sin(tilt), p.x * sin(tilt) + p.y * cos(tilt));
+        c = overA(c, float3(0.0), sdEllipse(q - float2(1.0, 1.6), float2(7.5, 3.0)), pixel, 0.18);
+        c = over(c, float3(0.6, 0.42, 0.25), sdSegment(q, float2(10.6, 0.0), float2(12.2, 0.0)) - 1.3, pixel);
+        c = over(c, float3(0.46, 0.7, 0.54), sdSegment(q, float2(6.0, 0.0), float2(10.6, 0.0)) - 1.2, pixel);
+        c = over(c, float3(0.52, 0.76, 0.6), sdEllipse(q, float2(7.5, 3.0)), pixel);
+        c = over(c, float3(0.96, 0.92, 0.8), sdEllipse(q - float2(-0.4, 0.0), float2(4.2, 1.3)), pixel);
+        if (!pixel) c = over(c, float3(0.86, 0.96, 0.9), sdEllipse(q - float2(-1.4, -1.6), float2(3.8, 0.45)), pixel);
+        break;
+    }
+    case 32: { // steam over land that has just surfaced
+        float cov = 0.0;
+        for (int i = 0; i < 4; i++) {
+            float fi = float(i);
+            float k = clamp((ph - fi * 0.25) / 2.0, 0.0, 1.0);
+            if (ph < fi * 0.25) continue;
+            float2 o = float2(sin(fi * 2.1) * 7.0 + sin(ph * 2.0 + fi) * 2.0, -2.0 - k * 22.0);
+            float d = length(p - o) - (3.0 + k * 7.0);
+            cov = max(cov, (pixel ? step(d, 0.0) : 1.0 - smoothstep(-1.0, 1.0, d)) * (1.0 - k) * 0.65);
+        }
+        c = float4(float3(0.96, 0.97, 0.98), cov);
         break;
     }
     default: { // petals
