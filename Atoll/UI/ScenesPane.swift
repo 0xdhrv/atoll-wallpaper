@@ -41,7 +41,7 @@ struct ScenesPane: View {
             } header: {
                 Text("Your scenes")
             } footer: {
-                Text("Scenes in the folder and from atoll:// links appear here; the Scene Lab writes the same files. Press 1–9 to switch to the first nine scenes while this window is in front. Right-click a scene to customize it.")
+                Text("Scenes in the folder and from atoll:// links appear here. Press 1–9 to switch to the first nine scenes while this window is in front. Right-click a scene to customize it.")
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
