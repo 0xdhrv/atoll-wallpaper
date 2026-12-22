@@ -13,6 +13,8 @@ overrides:
   "geist>next": "-"
   vite@*: "catalog:"
   ws@<8.23.0: ">=8.23.0"
+  # svgo 4.1 still asks for css-what 7, which has known advisories.
+  css-what@<8.1.0: ^8.1.0
   # Pinned: a 2.0 beta resolved next to @emnapi/core 1.x breaks `astro check`.
   "@emnapi/core": 1.11.3
   "@emnapi/runtime": 1.11.3
