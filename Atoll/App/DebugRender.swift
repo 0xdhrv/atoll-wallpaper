@@ -1,16 +1,34 @@
 #if DEBUG
 import AppKit
 import AtollCore
+import Metal
 import SwiftUI
 
 /// Developer tool: renders a recorded Finder reply without touching Finder or
 /// the desktop, for checking shaders and themes.
 ///
-///     Atoll.app/Contents/MacOS/Atoll --render <fixture.json> <out-dir> [theme-id ...] [--outlines] [--named] [--smooth] [--iso] [--time HH:MM] [--now seconds]
+///     Atoll.app/Contents/MacOS/Atoll --render <fixture.json> <out-dir> [theme-id ...] [--outlines] [--named] [--smooth] [--iso] [--time HH:MM] [--now seconds] [--bench]
 ///
 /// Uses the running example's display: 1512 × 982 pt at 2×.
 @MainActor
 enum DebugRender {
+    /// `--mcp-local` answers MCP lines on stdin in this process, with no wallpaper, windows or
+    /// endpoint. Read-only tools only: the others would change the real preferences and scenes.
+    static func runMCPIfRequested(model: AppModel) -> Bool {
+        guard CommandLine.arguments.contains("--mcp-local") else { return false }
+        var dispatcher = makeMCPDispatcher(model: model)
+        dispatcher.tools.removeAll { !$0.readOnly }
+        Task { @MainActor in
+            while let line = readLine() {
+                if let reply = await dispatcher.handle(body: Data(line.utf8)) {
+                    FileHandle.standardOutput.write(reply + Data("\n".utf8))
+                }
+            }
+            exit(0)
+        }
+        return true
+    }
+
     static func runIfRequested() -> Bool {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: "--render"), args.count > i + 2 else { return false }
@@ -63,6 +81,11 @@ enum DebugRender {
                 }
                 if flags.contains("--outlines") { scene.outlines = rects.flatMap { [$0.image, $0.label] } }
                 for _ in 0..<90 { scene.stepVisitors(dt: 1.0 / 30) }
+                if flags.contains("--bench") {
+                    let (ms, drawn) = benchmark(scene)
+                    print("\(theme.id) \(String(format: "%.3f", ms)) ms GPU per frame, \(drawn) of 120 frames drawn over 4 s")
+                    continue
+                }
                 let start = Date()
                 guard let image = scene.renderImage(time: renderTime, animateWater: true) else { continue }
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
@@ -73,6 +96,33 @@ enum DebugRender {
             }
         }
         exit(0)
+    }
+
+    /// Median GPU milliseconds of a live frame over four seconds at 30 fps,
+    /// and how many of those frames a host would draw.
+    private static func benchmark(_ scene: TerrainScene) -> (ms: Double, drawn: Int) {
+        let ctx = MetalContext.shared
+        let d = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: ctx.sceneFormat, width: Int(scene.pixelSize.width), height: Int(scene.pixelSize.height), mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        d.storageMode = .private
+        guard let target = ctx.device.makeTexture(descriptor: d) else { return (0, 0) }
+        var times: [Double] = []
+        var shown: Double?
+        var drawn = 0
+        for i in 0..<120 {
+            let time = 12 + Double(i) / 30
+            scene.stepVisitors(dt: 1.0 / 30)
+            let beat = scene.heldBeat(at: time)
+            if beat == nil || beat != shown { drawn += 1 }
+            shown = beat
+            guard let cb = ctx.queue.makeCommandBuffer() else { continue }
+            scene.encode(into: target, commandBuffer: cb, time: time, animateWater: true)
+            cb.commit()
+            cb.waitUntilCompleted()
+            times.append((cb.gpuEndTime - cb.gpuStartTime) * 1000)
+        }
+        return (times.sorted()[times.count / 2], drawn)
     }
 }
 #endif

@@ -420,7 +420,8 @@ final class AppModel {
         let source = sampleWhenEmpty && (layout?.items.isEmpty ?? true) ? SceneAuthoring.sampleLayout(screen: geometry) : layout
         if let source {
             let rects = iconRects(layout: source, screen: geometry, measure: Self.measure)
-            scene.setRects(rects, items: source.items, now: CACurrentMediaTime(), animate: false)
+            // Offscreen frames are drawn at small times, so the layout must settle before them.
+            scene.setRects(rects, items: source.items, now: 0, animate: false)
         }
         return scene
     }
@@ -697,7 +698,7 @@ final class AppModel {
     private func makeSceneForMirror(_ geometry: ScreenGeometry, layout: IconLayout) -> TerrainScene {
         let scene = makeScene(for: geometry)
         scene.setVisitorsAllowed(false)
-        scene.setRects(iconRects(layout: layout, screen: geometry, measure: Self.measure), items: layout.items, now: CACurrentMediaTime(), animate: false)
+        scene.setRects(iconRects(layout: layout, screen: geometry, measure: Self.measure), items: layout.items, now: 0, animate: false)
         return scene
     }
 

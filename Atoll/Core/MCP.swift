@@ -173,11 +173,13 @@ public struct MCPDispatcher: Sendable {
 
     public var info: MCPServerInfo
     public var tools: [MCPTool]
+    public var skills: [MCPSkill]
     public var call: Call
 
-    public init(info: MCPServerInfo, tools: [MCPTool], call: @escaping Call) {
+    public init(info: MCPServerInfo, tools: [MCPTool], skills: [MCPSkill] = [], call: @escaping Call) {
         self.info = info
         self.tools = tools
+        self.skills = skills
         self.call = call
     }
 
@@ -212,7 +214,7 @@ public struct MCPDispatcher: Sendable {
         case "initialize":
             return Self.success(id: id, [
                 "protocolVersion": .string(MCPProtocol.negotiate(params["protocolVersion"]?.string)),
-                "capabilities": ["tools": ["listChanged": false]],
+                "capabilities": .object(capabilities),
                 "serverInfo": ["name": .string(info.name), "title": .string(info.title), "version": .string(info.version)],
                 "instructions": .string(info.instructions),
             ])
@@ -229,12 +231,48 @@ public struct MCPDispatcher: Sendable {
             if result.isError { body["isError"] = true }
             return Self.success(id: id, .object(body))
         case "resources/list":
-            return Self.success(id: id, ["resources": []])
+            return Self.success(id: id, ["resources": .array(skills.map(\.resourceJSON))])
+        case "resources/templates/list":
+            return Self.success(id: id, ["resourceTemplates": []])
+        case "resources/read":
+            guard let skill = skills.first(where: { $0.uri == params["uri"]?.string }) else {
+                return Self.failure(id: id, code: -32602, message: "Unknown resource: \(params["uri"]?.string ?? "(none)")")
+            }
+            return Self.success(id: id, Self.cacheable([
+                "contents": [["uri": .string(skill.uri), "mimeType": "text/markdown", "text": .string(skill.markdown)]],
+            ]))
+        case "skills/list":
+            return Self.success(id: id, Self.cacheable(["skills": .array(skills.map(\.json))]))
+        case "skills/get":
+            guard let skill = skills.first(where: { $0.uri == params["uri"]?.string }) else {
+                return Self.failure(id: id, code: -32602, message: "Unknown skill: \(params["uri"]?.string ?? "(none)")")
+            }
+            return Self.success(id: id, Self.cacheable(["skill": skill.json]))
         case "prompts/list":
-            return Self.success(id: id, ["prompts": []])
+            return Self.success(id: id, ["prompts": .array(skills.map(\.promptJSON))])
+        case "prompts/get":
+            guard let skill = skills.first(where: { $0.name == params["name"]?.string }) else {
+                return Self.failure(id: id, code: -32602, message: "Unknown prompt: \(params["name"]?.string ?? "(none)")")
+            }
+            return Self.success(id: id, skill.prompt(idea: params["arguments"]?["idea"]?.string))
         default:
             return Self.failure(id: id, code: -32601, message: "Method not found: \(method)")
         }
+    }
+
+    private var capabilities: [String: JSONValue] {
+        var c: [String: JSONValue] = ["tools": ["listChanged": false]]
+        if !skills.isEmpty {
+            c["resources"] = [:]
+            c["prompts"] = [:]
+            c["extensions"] = ["io.modelcontextprotocol/skills": [:]]
+        }
+        return c
+    }
+
+    /// The fields the skills extension asks for on every result. They change only with the app.
+    private static func cacheable(_ result: JSONValue) -> JSONValue {
+        result.merging(["resultType": "complete", "ttlMs": 300_000, "cacheScope": "public"])
     }
 
     static func success(id: JSONValue, _ result: JSONValue) -> JSONValue {

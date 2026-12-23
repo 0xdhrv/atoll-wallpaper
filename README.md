@@ -107,6 +107,7 @@ desktop. `--welcome` shows the onboarding window again without resetting setup.
 | `Atoll/Hosts/`     | Desktop-level borderless windows, one per display.                            |
 | `Atoll/Render/`    | `TerrainScene`, `HostRenderer`, `Exporter`, and `Shaders/Terrain.msl`.        |
 | `Atoll/Themes/`    | One JSON file per scene.                                                      |
+| `Atoll/Skills/`    | The scene design guide that agents read over MCP.                             |
 | `Atoll/UI/`        | Menu, Settings panes and onboarding.                                          |
 | `Atoll/Resources/` | `AppIcon.icon`, `Info.plist`, entitlements, the disk image background.        |
 | `AtollTests/`      | Tests and recorded Finder replies in `Fixtures/`.                             |
@@ -138,14 +139,24 @@ running app; **Copy Config for Claude Desktop** in the same pane gives the JSON.
 | Tool                    | Does                                                                |
 | ----------------------- | ------------------------------------------------------------------- |
 | `get_status`            | On/off, sync status, active scene, app-wide settings                |
+| `get_design_guide`      | How to design a good scene: colours, night, scenery, what to check  |
 | `list_scenes`           | Every scene, built in or the user's                                 |
 | `get_scene`             | A scene's definition, slider values and ranges, share link          |
 | `select_scene`          | Shows a scene, or a random one                                      |
 | `update_scene_settings` | One scene's sliders (brightness, distance, pixel art…)              |
 | `update_app_settings`   | Light, visitors, isometric view, mirroring, random rotation…        |
-| `preview_scene`         | PNG of a saved scene or an unsaved draft, at any time of day        |
+| `preview_scene`         | PNG of a scene or draft (day, night, isometric, close-up) and notes |
 | `create_scene`          | Validates and saves a scene to Application Support › Atoll › Themes |
 | `delete_scene`          | Moves one of the user's scenes to the Trash                         |
+
+The guide is a skill, [`Atoll/Skills/design-atoll-scene/SKILL.md`](Atoll/Skills/design-atoll-scene/SKILL.md).
+Atoll serves it as a tool, a prompt, a resource and through the MCP skills extension, so agents
+that support any of them can use it. Previews come back with design notes: colours that are too
+close, too strong or misplaced, each with a hex value to try. The limits are in
+`Atoll/Core/SceneReview.swift`, and every built-in scene passes them.
+
+To try the read-only tools (guide, previews) from a debug build without touching your desktop,
+pipe JSON-RPC lines into `Atoll --mcp-local`.
 
 Previews draw grey squares for icons and never filenames. `defaults write app.atoll.Atoll mcpPort <port>`
 moves the endpoint.

@@ -52,7 +52,9 @@ describe("terrain", () => {
   it("never lets the coast come closer than the plate needs", () => {
     const beach = themeById("beach");
     const params = terrainParams(beach, { ...DEFAULT_SETTINGS, distance: 32 }, 7);
-    expect(params.distance).toBe(minimumDistance(params.windingAmplitude, beach.bands, 4));
+    expect(params.distance).toBe(
+      minimumDistance(params.windingAmplitude, beach.bands, params.pixelCell),
+    );
     expect(params.distance).toBeGreaterThan(32);
   });
 

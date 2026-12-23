@@ -1,5 +1,6 @@
 // GLSL ES 3.00 port of Atoll/Render/Shaders/Terrain.msl. Pixel coordinates are
-// y-down like Metal's; each fragment shader flips gl_FragCoord with uSize.y.
+// y-down like Metal's; each fragment shader flips gl_FragCoord by its target's
+// height. Pixel art bakes and draws one texel per cell; PRESENT_FRAG blows it up.
 // The coast field is stored packed in RGBA8 (24-bit fixed point), so the bake
 // needs no float render-target extension.
 
@@ -74,7 +75,8 @@ void main() {
 
 /** Coast field: smooth union of one rounded rect per icon, plus the coast noise. */
 export const BAKE_FRAG = /* glsl */ `${COMMON}
-uniform vec2 uSize;
+uniform vec2 uGrid;    // detail size, texels
+uniform float uTexel;  // pixels per texel: one pixel-art cell, or 1
 uniform int uCount;
 uniform vec4 uShapes[${MAX_SHAPES}]; // center.xy, halfSize.xy (pixels)
 uniform vec4 uT[${MAX_SHAPES / 4}]; // growth, four per vec4
@@ -88,7 +90,7 @@ uniform int uGenerator;
 out vec4 outColor;
 
 void main() {
-  vec2 p = vec2(gl_FragCoord.x, uSize.y - gl_FragCoord.y);
+  vec2 p = vec2(gl_FragCoord.x, uGrid.y - gl_FragCoord.y) * uTexel;
   float d = 4000.0;
   for (int i = 0; i < uCount; i++) {
     vec4 s = uShapes[i];
@@ -174,7 +176,8 @@ uniform float uBandPlate, uBandLine, uBandNear;
 uniform float uShallowsExtra;
 uniform float uCloudCover;
 uniform vec2 uSeedOffset;
-uniform vec2 uSize;
+uniform vec2 uSize;        // screen, pixels
+uniform float uTexel;      // pixels per texel: one pixel-art cell, or 1
 uniform int uAnimate;
 uniform float uPixelCell;
 uniform int uRippleCount;
@@ -204,8 +207,10 @@ struct Shade {
   float s;
   vec2 pt;
   float t;
-  float dither;
+  float dither; // where a tone step falls, 0...1; 0.5 when smooth
   bool pixel;
+  vec2 cell;    // pixel-art cell on screen
+  float slope;  // pixel mode: which way the coast faces, +1 up-left (lit) ... -1 down-right
 };
 
 float qz(float k, float levels, Shade sh) {
@@ -220,11 +225,23 @@ float edgeMask(float x, float edge, float soft, Shade sh) {
 
 float sampleS(vec2 px) {
   ivec2 sz = textureSize(uDetail, 0);
-  ivec2 c = ivec2(clamp(vec2(px.x, uSize.y - px.y), vec2(0.0), vec2(sz - 1)));
+  ivec2 c = ivec2(clamp(vec2(px.x / uTexel, float(sz.y) - px.y / uTexel), vec2(0.0), vec2(sz - 1)));
   vec4 v = texelFetch(uDetail, c, 0);
   vec3 b = floor(v.rgb * 255.0 + 0.5);
   float x = b.r * 65536.0 + b.g * 256.0 + b.b;
   return x / 16777215.0 * 4096.0 - 2048.0;
+}
+
+/**
+ * Light from the upper left on the rim of raised land: lit side towards
+ * light, far side towards dark. Smooth drawing stays as it is.
+ */
+vec3 rimLight(vec3 c, vec3 light, vec3 dark, Shade sh) {
+  if (!sh.pixel) return c;
+  float k = sh.slope + (sh.dither - 0.5) * 0.5;
+  if (k > 0.35) return mix(c, light, 0.35);
+  if (k < -0.35) return mix(c, dark, 0.28);
+  return c;
 }
 
 vec3 fireflies(vec3 c, Shade sh, vec2 px) {
@@ -258,15 +275,26 @@ vec3 shadeShore(Shade sh) {
     return c;
   }
   if (s <= 0.0) {
-    return mix(uPlate, uEdge, qz(smoothstep(uBandPlate, 0.0, s), 2.0, sh));
+    float wet = qz(smoothstep(uBandPlate, 0.0, s), 2.0, sh);
+    vec3 c = mix(uPlate, uEdge, wet);
+    return wet > 0.75 ? rimLight(c, uLine, uPlate * 0.7, sh) : c;
   }
   float k = smoothstep(uBandLine, near, s);
   vec3 c = mix(uNear, uFar, qz(k, 4.0, sh));
 
+  if (uStyle == 1 && sh.pixel) {
+    // Pen strokes one cell wide, closer together in each deeper band.
+    float band = floor(k * 2.99);
+    float period = 9.0 - 2.0 * band;
+    float along = sh.cell.x + sh.cell.y;
+    float stroke = step(along - floor(along / period) * period, 0.5) * step(-0.4, snoise(vec2(floor(along / period) * 5.3, (sh.cell.x - sh.cell.y) / 26.0)));
+    c = mix(c, uShadow, stroke * (0.16 + 0.08 * band));
+    return mix(c, uLine, step(s, max(2.0, uPixelCell)));
+  }
   if (uStyle == 1) {
     float spacing = mix(14.0, 7.0, k);
     float l = 1.0 - smoothstep(0.0, 0.9, abs(fract((pt.x + pt.y * 0.6) / spacing) - 0.5) * spacing);
-    c = mix(c, uShadow, (sh.pixel ? step(0.5, l) : l) * (0.18 + 0.25 * k));
+    c = mix(c, uShadow, l * (0.18 + 0.25 * k));
     c = mix(c, uLine, edgeMask(s, 2.0, 1.2, sh));
     return c;
   }
@@ -276,8 +304,11 @@ vec3 shadeShore(Shade sh) {
   if (s < reach) {
     float phase = (s + t * (7.0 + 6.0 * uSwell) + 4.0 * snoise(pt / 90.0)) / (16.0 + 8.0 * uSwell);
     float crest = fract(phase);
-    float width = (sh.pixel ? 0.12 : 0.08) + 0.04 * uSwell;
-    float wave = step(crest, width) * (1.0 - smoothstep(mix(near * 0.5, near, uSwell), reach, s)) * step(uBandLine + 3.0, s);
+    float spacing = 16.0 + 8.0 * uSwell;
+    // Pixel crests are exactly one cell thick, in dashes that slide along the shore.
+    float width = sh.pixel ? max(uPixelCell / spacing, 0.08) : 0.08 + 0.04 * uSwell;
+    float dash = sh.pixel ? step(-0.1 - 0.4 * uSwell, snoise(vec2(pt.x + pt.y, pt.x - pt.y) / 30.0 + vec2(t * 0.12, floor(phase) * 3.7))) : 1.0;
+    float wave = dash * step(crest, width) * (1.0 - smoothstep(mix(near * 0.5, near, uSwell), reach, s)) * step(uBandLine + 3.0, s);
     c = mix(c, uLine, wave * (0.35 + 0.25 * uSwell));
   }
 
@@ -302,14 +333,15 @@ vec3 shadeShore(Shade sh) {
   }
 
   if (s > near) {
-    float cellSize = sh.pixel ? max(uPixelCell, 2.0) : 18.0;
-    vec2 cell = floor(pt / (cellSize * (sh.pixel ? 4.0 : 1.0)));
+    vec2 cell = sh.pixel ? floor(sh.cell / 6.0) : floor(pt / 18.0);
     float h = hash21(cell + floor(uSeedOffset));
     float blink = step(0.55, fract(t * (0.25 + h * 0.4) + h * 7.0));
     float spark;
     if (sh.pixel) {
-      vec2 sub = floor(fract(pt / (cellSize * 4.0)) * 4.0);
-      spark = step(mix(0.965, 0.9, uNightness), h) * blink * step(length(sub - floor(vec2(h * 3.9, fract(h * 13.0) * 3.9))), 0.1);
+      // One cell, opening into a small cross at the top of its twinkle.
+      vec2 o = abs(sh.cell - cell * 6.0 - 1.0 - floor(vec2(fract(h * 71.0), fract(h * 13.0)) * 4.0));
+      float peak = step(0.85, fract(t * (0.25 + h * 0.4) + h * 7.0));
+      spark = step(mix(0.93, 0.82, uNightness), h) * blink * (o.x + o.y < 0.5 ? 1.0 : (o.x + o.y < 1.5 ? 0.55 * peak : 0.0));
     } else {
       vec2 f = fract(pt / 18.0) - 0.5;
       spark = step(mix(0.9, 0.8, uNightness), h) * smoothstep(0.1, 0.0, length(f)) * blink;
@@ -364,6 +396,19 @@ float cloudDepth(vec2 q, float size, vec2 cell) {
   return d * size;
 }
 
+/** Tufts of grass, three cells wide, whose tips lean over as a gust passes. */
+vec3 tufts(vec3 ground, float gust, Shade sh) {
+  vec2 plot = floor(sh.cell / 8.0);
+  float h = hash21(plot + floor(uSeedOffset));
+  if (h > 0.22) return ground;
+  vec2 o = sh.cell - plot * 8.0 - floor(vec2(fract(h * 171.0), fract(h * 113.0)) * 5.0);
+  float lean = step(0.35, gust);
+  if (o.y == 0.0 && (o.x == lean || o.x == 2.0 + lean)) return mix(ground, uAccent, 0.75 - 0.55 * uNightness);
+  if (o.y == 1.0 && (o.x == 0.0 || o.x == 2.0)) return mix(ground, uAccent, 0.4 - 0.3 * uNightness);
+  if (o.y == 1.0 && o.x == 1.0) return mix(ground, uShadow, 0.25);
+  return ground;
+}
+
 vec3 shadeCanopy(Shade sh, float sShadow) {
   float s = sh.s, t = sh.t;
   vec2 pt = sh.pt;
@@ -371,6 +416,7 @@ vec3 shadeCanopy(Shade sh, float sShadow) {
   vec3 ground = mix(uNear, uFar, qz(m, 3.0, sh));
   float gust = snoise(vec2(pt.x - t * 40.0, pt.y * 1.6 - t * 8.0) / 220.0);
   ground = mix(ground, uAccent, qz(smoothstep(0.55, 0.9, gust), 2.0, sh) * 0.22);
+  if (sh.pixel) ground = tufts(ground, gust, sh);
 
   vec2 wind = vec2(t * 6.0, t * 2.0);
   vec2 cellSize = vec2(230.0, 170.0);
@@ -402,11 +448,54 @@ vec3 shadeCanopy(Shade sh, float sShadow) {
   } else if (s <= 0.0) {
     c = mix(uPlate, uEdge, qz(smoothstep(uBandPlate, 0.0, s), 2.0, sh));
     c = mix(c, uLine, edgeMask(-s, 3.0, 3.0, sh) * 0.4);
+    if (s > uBandPlate * 0.6) c = rimLight(c, uLine, uShadow, sh);
   } else {
     c = mix(ground, uLine, edgeMask(s, 1.2, 1.2, sh) * 0.6);
   }
   vec3 freeColor = mix(uEdge, uLine, 0.45 + 0.35 * puff);
   return mix(c, freeColor, freeC * 0.95);
+}
+
+/** One of five flat tones for a point v (in radii) on a round crown lit from the upper left. */
+vec3 crownTone(vec2 v, float leaf, float id, bool covered) {
+  vec3 n = vec3(v, sqrt(max(0.0, 1.0 - dot(v, v))));
+  float light = dot(n, vec3(-0.42, -0.62, 0.66)) + leaf * 0.17 + (id - 0.5) * 0.24;
+  if (covered) light -= 0.45;
+  if (light < 0.08) return mix(uShadow, uFar, 0.3);
+  if (light < 0.42) return mix(uShadow, uFar, 0.72);
+  if (light < 0.74) return mix(uFar, uNear, 0.3 * id);
+  if (light < 0.98) return uNear;
+  // By night the accent is moonlight: only a hint of it reaches the leaves.
+  return mix(uNear, uAccent, 0.5 - 0.42 * uNightness);
+}
+
+/**
+ * Pixel-art treetops: round crowns that overlap from back to front, each lit
+ * from the upper left in five flat tones with a leafy edge. A gust crossing
+ * the forest nudges whole crowns one cell over.
+ */
+vec3 crowns(Shade sh) {
+  const float grid = 32.0;
+  vec2 home = floor(sh.pt / grid);
+  float leaf = snoise(sh.cell / 2.6);
+  float front = -1e9, cover = -1e9, id = 0.0;
+  vec2 v = vec2(0.0);
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 cc = home + vec2(float(x), float(y));
+      float h = hash21(cc);
+      vec2 at = (cc + 0.2 + 0.6 * vec2(h, hash21(cc + vec2(4096.0, 0.0)))) * grid;
+      at.x += step(0.72, sin(sh.t * 1.3 - (at.x + at.y * 0.4) / 110.0 + h * 1.5)) * uPixelCell;
+      float radius = grid * (0.66 + 0.24 * fract(h * 57.0));
+      vec2 d = sh.pt - at;
+      float gap = length(d) - radius - leaf * 2.6;
+      if (gap <= 0.0 && at.y > front) { front = at.y; v = d / radius; id = fract(h * 91.0); }
+      // Crowns nearer the viewer shade the ones behind them.
+      if (gap > 0.0 && gap < uPixelCell * 1.5) cover = max(cover, at.y);
+    }
+  }
+  if (front < -1e8) return uShadow;
+  return crownTone(v, leaf, id, cover > front);
 }
 
 vec3 shadeClearing(Shade sh) {
@@ -427,6 +516,7 @@ vec3 shadeClearing(Shade sh) {
     col = mix(col, uLine, edgeMask(s, 3.0, 3.0, sh) * 0.5);
     return col;
   }
+  if (sh.pixel && uIso == 0) return mix(crowns(sh), uLine, step(s, uPixelCell) * (0.6 - 0.45 * uNightness));
   vec2 sway = vec2(sin(t * 0.6 + pt.y / 200.0), cos(t * 0.5 + pt.x / 230.0)) * 1.5;
   vec2 qp = (pt + sway) / 34.0;
   vec2 cell = floor(qp);
@@ -669,10 +759,58 @@ vec3 isoGround(IsoHit hit, vec2 l, vec2 w, Shade sh) {
   return mix(c, uLine, edgeMask(edge, uBandLine * 0.45 * breathe, 1.0, sh));
 }
 
+/**
+ * Pixel-art forest seen from the side: every tree is a round crown on a short
+ * trunk, standing on the ground and hiding what is behind it. No crown rises
+ * above uTop or leans into the clearing, so labels keep their room.
+ */
+vec3 isoForest(vec2 W0, float f, float fs, Shade sh) {
+  float cell = uPixelCell;
+  float size = clamp(uTop * 0.56, 5.0, 15.0);
+  float grid = size * 1.6;
+  float lift = uTop - size * 1.1;
+  float leaf = snoise(sh.cell / 2.6);
+  vec3 floorColor = mix(uShadow, uFar, 0.3 + 0.22 * step(0.3, leaf));
+  vec3 ground = f <= 0.0 ? mix(uPlate, uShadow, qz(smoothstep(-22.0, 0.0, fs), 3.0, sh) * 0.45) : floorColor;
+  float front = -1e9, cover = -1e9, id = 0.0, shade = 0.0;
+  vec2 v = vec2(0.0);
+  bool trunk = false;
+  vec2 home = floor((W0 + lift + uSeedOffset) / grid);
+  for (int y = -2; y <= 2; y++) {
+    for (int x = -2; x <= 2; x++) {
+      vec2 cc = home + vec2(float(x), float(y));
+      float h = hash21(cc);
+      vec2 at = (cc + 0.2 + 0.6 * vec2(h, hash21(cc + vec2(4096.0, 0.0)))) * grid - uSeedOffset;
+      // From the tree's foot to this point, on screen, in points; up is negative.
+      vec2 d = vec2((W0.x - W0.y) - (at.x - at.y), (W0.x + W0.y - at.x - at.y) * 0.5);
+      float radius = size * (0.78 + 0.22 * fract(h * 57.0));
+      if (abs(d.x) > radius + cell * 3.0 || d.y > cell * 3.0 + radius || d.y < -uTop - cell * 3.0) continue;
+      if (tileF(floor((at - uOrigin) / uTile)) < radius * 0.75) continue;
+      float depth = at.x + at.y;
+      shade = max(shade, step(length(d / vec2(radius, radius * 0.5) - vec2(0.35, 0.2)), 1.0));
+      if (abs(d.x) < cell && d.y <= 0.0 && d.y > -lift && depth > front) { front = depth; trunk = true; }
+      d.y += lift;
+      d.x -= step(0.72, sin(sh.t * 1.3 - depth / 110.0 + h * 1.5)) * cell;
+      float gap = length(d) - radius - min(leaf * 2.2, 0.0);
+      if (gap <= 0.0 && depth > front) { front = depth; trunk = false; v = d / radius; id = fract(h * 91.0); }
+      if (gap > 0.0 && gap < cell * 1.5) cover = max(cover, depth);
+    }
+  }
+  if (front < -1e8) return mix(ground, uShadow, shade * 0.35);
+  if (trunk) return mix(uShadow, vec3(0.36, 0.25, 0.17), 0.45);
+  return crownTone(v, leaf, id, cover > front);
+}
+
 vec3 shadeIso(inout Shade sh, vec2 spx) {
   gWind = sh.t;
   vec2 p = spx / uScale;
   vec2 W0 = vec2(p.y + p.x * 0.5, p.y - p.x * 0.5);
+  if (sh.pixel && uGenerator == 2 && uStyle != 2) {
+    float f = tileF(floor((W0 - uOrigin) / uTile));
+    sh.pt = W0 + uSeedOffset;
+    sh.s = f;
+    return fireflies(isoForest(W0, f, tileFs(W0), sh), sh, spx);
+  }
   IsoHit hit = isoCast(W0);
   vec2 w = W0 + vec2(hit.y);
   vec2 l = (w - uOrigin) / uTile - hit.c;
@@ -690,17 +828,21 @@ vec3 shadeIso(inout Shade sh, vec2 spx) {
 }
 
 void main() {
-  vec2 px = vec2(gl_FragCoord.x, uSize.y - gl_FragCoord.y);
-  float cellPx = uPixelCell * uScale;
+  vec2 px = vec2(gl_FragCoord.x, float(textureSize(uDetail, 0).y) - gl_FragCoord.y);
   Shade sh;
-  sh.pixel = cellPx >= 1.5;
-  vec2 cell = sh.pixel ? floor(px / cellPx) : px;
-  vec2 spx = sh.pixel ? (cell + 0.5) * cellPx : px;
+  sh.pixel = uTexel > 1.0;
+  vec2 cell = floor(px);
+  vec2 spx = px * uTexel;
+  sh.cell = cell;
   sh.s = sampleS(spx);
+  sh.slope = 0.0;
+  if (sh.pixel && uIso == 0 && sh.s > uBandPlate && sh.s <= 0.0) {
+    sh.slope = (sampleS(spx - 2.0 * uTexel) - sampleS(spx + 2.0 * uTexel)) / (5.6 * uPixelCell);
+  }
   sh.pt = spx / uScale + uSeedOffset;
   float time = uAnimate == 1 ? uTime : 0.0;
   sh.t = sh.pixel ? floor(time * 8.0) / 8.0 : time;
-  sh.dither = sh.pixel ? bayer4(cell) : 0.5;
+  sh.dither = sh.pixel ? 0.5 + 0.34 * snoise(cell / 2.9) : 0.5;
 
   vec3 c;
   if (uIso == 1) {
@@ -764,7 +906,7 @@ out vec4 outColor;
 /** Coast distance in points at a y-down pixel, from the baked field. */
 float coastAt(vec2 px) {
   ivec2 sz = textureSize(uDetail, 0);
-  ivec2 c = ivec2(clamp(vec2(px.x, uViewport.y - px.y), vec2(0.0), vec2(sz - 1)));
+  ivec2 c = ivec2(clamp(vec2(px.x, uViewport.y - px.y) * vec2(sz) / uViewport, vec2(0.0), vec2(sz - 1)));
   vec3 b = floor(texelFetch(uDetail, c, 0).rgb * 255.0 + 0.5);
   return (b.r * 65536.0 + b.g * 256.0 + b.b) / 16777215.0 * 4096.0 - 2048.0;
 }
@@ -1241,8 +1383,8 @@ vec2 rot(vec2 q, float a) {
 
 void main() {
   bool pixel = uCellPx >= 1.5;
-  vec2 px = vec2(gl_FragCoord.x, uViewport.y - gl_FragCoord.y);
-  if (pixel) px = (floor(px / uCellPx) + 0.5) * uCellPx;
+  // Pixel art draws one fragment per cell, so sprites share the terrain's grid.
+  vec2 px = vec2(gl_FragCoord.x * (pixel ? uCellPx : 1.0), uViewport.y - gl_FragCoord.y * (pixel ? uCellPx : 1.0));
   vec2 l = (px - uCenter) / uSpriteScale;
   float c0 = cos(-uHeading), s0 = sin(-uHeading);
   vec2 p = vec2(l.x * c0 - l.y * s0, l.x * s0 + l.y * c0);
@@ -1436,11 +1578,16 @@ void main() {
   } else if (uKind == 20) { // flower
     float f = fract(ph * 0.31);
     vec3 col = f > 0.66 ? vec3(0.99, 0.95, 0.95) : (f > 0.33 ? vec3(0.99, 0.84, 0.3) : vec3(0.97, 0.6, 0.75));
-    for (int i = 0; i < 5; i++) {
+    // Small cells: four petals placed cell by cell around a dark heart, lit from the upper left.
+    vec2 o = (px - uCenter) / uCellPx;
+    vec2 k = floor(abs(o));
+    bool small = pixel && uCellPx <= 4.0 * uSpriteScale;
+    if (small && k.x + k.y < 1.5) c = vec4(k.x + k.y < 0.5 ? vec3(0.86, 0.5, 0.14) : col * (o.x + o.y > 0.0 ? 0.84 : 1.0), 1.0);
+    for (int i = 0; i < 5 && !small; i++) {
       float a = float(i) * 1.2566 + ph;
       c = over(c, col, length(p - vec2(cos(a), sin(a)) * 2.8) - 2.0, pixel);
     }
-    c = over(c, vec3(0.95, 0.72, 0.2), length(p) - 1.3, pixel);
+    if (!small) c = over(c, vec3(0.95, 0.72, 0.2), length(p) - 1.3, pixel);
   } else if (uKind == 21) { // cactus
     float a = atan(p.y, p.x);
     float rib = 0.5 + 0.5 * cos(a * 8.0);
@@ -1517,9 +1664,9 @@ void main() {
     float tower = max(abs(p.y + 8.5) - 8.5, abs(p.x) - mix(3.4, 2.4, k));
     vec3 band = fract(-p.y / 5.5) < 0.5 ? vec3(0.86, 0.22, 0.2) : vec3(0.97, 0.96, 0.93);
     c = over(c, band * (p.x > 1.0 ? 0.84 : 1.0), tower, pixel);
-    c = over(c, vec3(0.2, 0.2, 0.24), max(abs(p.y + 17.8) - 0.8, abs(p.x) - 3.4), pixel);
+    c = over(c, vec3(0.2, 0.2, 0.24), max(abs(p.y + 17.8) - (pixel ? 1.1 : 0.8), abs(p.x) - 3.4), pixel);
     c = over(c, mix(vec3(0.98, 0.86, 0.45), vec3(1.0, 0.95, 0.6) * glowDiv, night), max(abs(p.y + 20.0) - 1.4, abs(p.x) - 1.9), pixel);
-    float roof = max(max(p.y + 21.4, -(p.y + 24.6)), abs(p.x) - 2.7 * clamp((p.y + 24.6) / 3.2, 0.0, 1.0));
+    float roof = max(max(p.y + 21.4, -(p.y + 24.6)), abs(p.x) - 2.7 * (pixel ? 1.0 : clamp((p.y + 24.6) / 3.2, 0.0, 1.0)));
     c = over(c, vec3(0.72, 0.18, 0.17), roof, pixel);
   } else if (uKind == 27) { // volcanic islet seen from the side, smoke drifting from the crater
     float night = smoothstep(0.15, 0.6, uNightness);
@@ -1612,14 +1759,21 @@ export const PRESENT_FRAG = /* glsl */ `${COMMON}
 uniform sampler2D uCurrent;
 uniform sampler2D uPrevious;
 uniform float uFade;
-uniform float uCellPx;
+uniform float uCellPx;     // pixels per texel of uCurrent; 1 when smooth
+uniform float uPreviousPx; // pixels per texel of uPrevious
 uniform vec2 uSize;
 out vec4 outColor;
+
+vec4 texel(sampler2D tex, float size) {
+  ivec2 n = textureSize(tex, 0);
+  ivec2 c = ivec2(vec2(gl_FragCoord.x, uSize.y - gl_FragCoord.y) / size);
+  return texelFetch(tex, clamp(ivec2(c.x, n.y - 1 - c.y), ivec2(0), n - 1), 0);
+}
+
 void main() {
-  vec2 uv = gl_FragCoord.xy / uSize;
-  vec4 a = texture(uCurrent, uv);
+  vec4 a = texel(uCurrent, uCellPx);
   if (uFade >= 1.0) { outColor = a; return; }
-  vec4 b = texture(uPrevious, uv);
+  vec4 b = texel(uPrevious, uPreviousPx);
   if (uCellPx >= 1.5) {
     vec2 cell = floor(vec2(gl_FragCoord.x, uSize.y - gl_FragCoord.y) / (uCellPx * 2.0));
     outColor = uFade > bayer4(cell) ? a : b;

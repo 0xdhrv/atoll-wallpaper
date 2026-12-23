@@ -343,7 +343,7 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(s.distance, 100)
         XCTAssertFalse(s.visitors)
         XCTAssertTrue(s.pixelArt)
-        XCTAssertEqual(s.pixelSize, 4)
+        XCTAssertEqual(s.pixelSize, 3)
     }
 
     func testSettingsClamp() {

@@ -25,9 +25,10 @@ struct DetailUniforms {
     float scale;
     float amp;
     float2 seedOffset;
-    uint generator;    // 0 shore, 1 canopy, 2 clearing
-    float texelPixels;
-    float2 pad;
+    uint generator;     // 0 shore, 1 canopy, 2 clearing
+    float texelPixels;  // pixels per field texel
+    float detailPixels; // pixels per detail texel: one pixel-art cell, or 1
+    float pad;
 };
 
 // ---------------------------------------------------------------- noise
@@ -102,7 +103,8 @@ kernel void bakeField(texture2d<half, access::write> out [[texture(0)]],
     out.write(half4(half(clamp(d, -4000.0, 4000.0))), gid);
 }
 
-/// Full-resolution coast: the baked field plus two octaves of noise.
+/// The coast: the baked field plus two octaves of noise, one texel per pixel
+/// or, in pixel art, per cell.
 /// Seeded from theme id and display UUID, so the same layout always gives
 /// the same coast.
 kernel void bakeDetail(texture2d<half, access::sample> field [[texture(0)]],
@@ -111,7 +113,7 @@ kernel void bakeDetail(texture2d<half, access::sample> field [[texture(0)]],
                        uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
-    float2 p = float2(gid) + 0.5;
+    float2 p = (float2(gid) + 0.5) * u.detailPixels;
     float2 uv = p / (float2(field.get_width(), field.get_height()) * u.texelPixels);
     float f = float(field.sample(lin, uv).r);
     float2 pt = p / u.scale + u.seedOffset;
@@ -248,11 +250,14 @@ struct Shade {
     float s;       // signed distance from the coast, points
     float2 pt;     // seeded position, points
     float t;       // animation time (stepped in pixel mode)
-    float dither;  // 0.5 when smooth
+    float dither;  // where a tone step falls, 0...1; 0.5 when smooth
     bool pixel;
+    float2 cell;   // pixel-art cell on screen
+    float slope;   // pixel mode: which way the coast faces, +1 up-left (lit) ... -1 down-right
 };
 
-/// Smooth mix factor, or a dithered step between `levels` bands in pixel mode.
+/// Smooth mix factor, or a clean step between `levels` bands in pixel mode,
+/// its edge broken into small clumps by `dither`.
 static float q(float k, float levels, thread const Shade& sh) {
     k = clamp(k, 0.0, 1.0);
     if (!sh.pixel) return k;
@@ -264,9 +269,26 @@ static float edgeMask(float x, float edge, float soft, thread const Shade& sh) {
     return sh.pixel ? step(x, edge) : 1.0 - smoothstep(edge - soft, edge, x);
 }
 
-static float sampleS(texture2d<half, access::read> detail, float2 px) {
-    uint2 c = uint2(clamp(px, float2(0.0), float2(detail.get_width() - 1, detail.get_height() - 1)));
+/// Coast distance at a screen pixel. `texel` is the size of a detail texel in pixels.
+static float sampleS(texture2d<half, access::read> detail, float2 px, float texel) {
+    uint2 c = uint2(clamp(px / texel, float2(0.0), float2(detail.get_width() - 1, detail.get_height() - 1)));
     return float(detail.read(c).r);
+}
+
+/// Pixels per detail texel: pixel art bakes and draws one texel per cell.
+static float detailTexel(constant CompositeUniforms& u) {
+    float cellPx = u.pixelCell * u.scale;
+    return cellPx >= 1.5 ? cellPx : 1.0;
+}
+
+/// Light from the upper left on the rim of raised land: lit side towards
+/// `light`, far side towards `dark`. Flat land and smooth drawing stay as they are.
+static float3 rimLight(float3 c, float3 light, float3 dark, thread const Shade& sh) {
+    if (!sh.pixel) return c;
+    float k = sh.slope + (sh.dither - 0.5) * 0.5;
+    if (k > 0.35) return mix(c, light, 0.35);
+    if (k < -0.35) return mix(c, dark, 0.28);
+    return c;
 }
 
 /// Fireflies over open ground at night. They glow brighter near the cursor.
@@ -303,17 +325,28 @@ static float3 shadeShore(thread const Shade& sh, constant CompositeUniforms& u) 
         return c;
     }
     if (s <= 0.0) {
-        return mix(u.plate.rgb, u.edge.rgb, q(smoothstep(u.bandPlate, 0.0, s), 2.0, sh));
+        float wet = q(smoothstep(u.bandPlate, 0.0, s), 2.0, sh);
+        float3 c = mix(u.plate.rgb, u.edge.rgb, wet);
+        return wet > 0.75 ? rimLight(c, u.line.rgb, u.plate.rgb * 0.7, sh) : c;
     }
 
     // Water: shallows to deep in a few clean bands.
     float k = smoothstep(u.bandLine, near, s);
     float3 c = mix(u.near.rgb, u.far.rgb, q(k, 4.0, sh));
 
+    if (u.style == 1 && sh.pixel) {
+        // Pen strokes one cell wide, closer together in each deeper band.
+        float band = floor(k * 2.99);
+        float period = 9.0 - 2.0 * band;
+        float along = sh.cell.x + sh.cell.y;
+        float stroke = step(along - floor(along / period) * period, 0.5) * step(-0.4, snoise(float2(floor(along / period) * 5.3, (sh.cell.x - sh.cell.y) / 26.0)));
+        c = mix(c, u.shadow.rgb, stroke * (0.16 + 0.08 * band));
+        return mix(c, u.line.rgb, step(s, max(2.0, u.pixelCell)));
+    }
     if (u.style == 1) {
         float spacing = mix(14.0, 7.0, k);
         float l = 1.0 - smoothstep(0.0, 0.9, abs(fract((pt.x + pt.y * 0.6) / spacing) - 0.5) * spacing);
-        c = mix(c, u.shadow.rgb, (sh.pixel ? step(0.5, l) : l) * (0.18 + 0.25 * k));
+        c = mix(c, u.shadow.rgb, l * (0.18 + 0.25 * k));
         c = mix(c, u.line.rgb, edgeMask(s, 2.0, 1.2, sh));
         return c;
     }
@@ -324,8 +357,11 @@ static float3 shadeShore(thread const Shade& sh, constant CompositeUniforms& u) 
     if (s < reach) {
         float phase = (s + t * (7.0 + 6.0 * u.swell) + 4.0 * snoise(pt / 90.0)) / (16.0 + 8.0 * u.swell);
         float crest = fract(phase);
-        float width = (sh.pixel ? 0.12 : 0.08) + 0.04 * u.swell;
-        float wave = step(crest, width) * (1.0 - smoothstep(mix(near * 0.5, near, u.swell), reach, s)) * step(u.bandLine + 3.0, s);
+        float spacing = 16.0 + 8.0 * u.swell;
+        // Pixel crests are exactly one cell thick, in dashes that slide along the shore.
+        float width = sh.pixel ? max(u.pixelCell / spacing, 0.08) : 0.08 + 0.04 * u.swell;
+        float dash = sh.pixel ? step(-0.1 - 0.4 * u.swell, snoise(float2(pt.x + pt.y, pt.x - pt.y) / 30.0 + float2(t * 0.12, floor(phase) * 3.7))) : 1.0;
+        float wave = dash * step(crest, width) * (1.0 - smoothstep(mix(near * 0.5, near, u.swell), reach, s)) * step(u.bandLine + 3.0, s);
         c = mix(c, u.line.rgb, wave * (0.35 + 0.25 * u.swell));
     }
 
@@ -352,14 +388,15 @@ static float3 shadeShore(thread const Shade& sh, constant CompositeUniforms& u) 
 
     // Sparkles on deep water by day, stars reflected at night.
     if (s > near) {
-        float cellSize = sh.pixel ? max(u.pixelCell, 2.0) : 18.0;
-        float2 cell = floor(pt / (cellSize * (sh.pixel ? 4.0 : 1.0)));
+        float2 cell = sh.pixel ? floor(sh.cell / 6.0) : floor(pt / 18.0);
         float h = hash21(cell + floor(u.seedOffset));
         float blink = step(0.55, fract(t * (0.25 + h * 0.4) + h * 7.0));
         float spark;
         if (sh.pixel) {
-            float2 sub = floor(fract(pt / (cellSize * 4.0)) * 4.0);
-            spark = step(mix(0.965, 0.9, u.nightness), h) * blink * step(length(sub - floor(float2(h * 3.9, fract(h * 13.0) * 3.9))), 0.1);
+            // One cell, opening into a small cross at the top of its twinkle.
+            float2 o = abs(sh.cell - cell * 6.0 - 1.0 - floor(float2(fract(h * 71.0), fract(h * 13.0)) * 4.0));
+            float peak = step(0.85, fract(t * (0.25 + h * 0.4) + h * 7.0));
+            spark = step(mix(0.93, 0.82, u.nightness), h) * blink * (o.x + o.y < 0.5 ? 1.0 : (o.x + o.y < 1.5 ? 0.55 * peak : 0.0));
         } else {
             float2 f = fract(pt / 18.0) - 0.5;
             spark = step(mix(0.9, 0.8, u.nightness), h) * smoothstep(0.1, 0.0, length(f)) * blink;
@@ -397,6 +434,19 @@ static float cloudDepth(float2 q, float size, float2 cell) {
     return d * size;
 }
 
+/// Tufts of grass, three cells wide, whose tips lean over as a gust passes.
+static float3 tufts(float3 ground, float gust, thread const Shade& sh, constant CompositeUniforms& u) {
+    float2 plot = floor(sh.cell / 8.0);
+    float h = hash21(plot + floor(u.seedOffset));
+    if (h > 0.22) return ground;
+    float2 o = sh.cell - plot * 8.0 - floor(float2(fract(h * 171.0), fract(h * 113.0)) * 5.0);
+    float lean = step(0.35, gust);
+    if (o.y == 0.0 && (o.x == lean || o.x == 2.0 + lean)) return mix(ground, u.accent.rgb, 0.75 - 0.55 * u.nightness);
+    if (o.y == 1.0 && (o.x == 0.0 || o.x == 2.0)) return mix(ground, u.accent.rgb, 0.4 - 0.3 * u.nightness);
+    if (o.y == 1.0 && o.x == 1.0) return mix(ground, u.shadow.rgb, 0.25);
+    return ground;
+}
+
 static float3 shadeCanopy(thread const Shade& sh, float sShadow, texture2d<half, access::read> detail, constant CompositeUniforms& u) {
     float s = sh.s, t = sh.t;
     float2 pt = sh.pt;
@@ -405,6 +455,7 @@ static float3 shadeCanopy(thread const Shade& sh, float sShadow, texture2d<half,
     float3 ground = mix(u.near.rgb, u.far.rgb, q(m, 3.0, sh));
     float gust = snoise(float2(pt.x - t * 40.0, pt.y * 1.6 - t * 8.0) / 220.0);
     ground = mix(ground, u.accent.rgb, q(smoothstep(0.55, 0.9, gust), 2.0, sh) * 0.22);
+    if (sh.pixel) ground = tufts(ground, gust, sh, u);
 
     // Free clouds drifting over the open meadow, kept away from icons.
     float2 wind = float2(t * 6.0, t * 2.0);
@@ -418,7 +469,7 @@ static float3 shadeCanopy(thread const Shade& sh, float sShadow, texture2d<half,
         float depth = cloudDepth(sky - cloud.xy, cloud.z, cell);
         if (depth <= 0.0) continue;
         // The whole cloud fades by how close its centre is to an icon, so none is cut in half.
-        float centre = sampleS(detail, (cloud.xy + wind - u.seedOffset) * u.scale);
+        float centre = sampleS(detail, (cloud.xy + wind - u.seedOffset) * u.scale, detailTexel(u));
         float mask = edgeMask(-depth, 0.0, 1.5, sh) * smoothstep(75.0, 125.0, centre);
         if (i == 0) {
             free = mask;
@@ -438,11 +489,52 @@ static float3 shadeCanopy(thread const Shade& sh, float sShadow, texture2d<half,
     } else if (s <= 0.0) {
         c = mix(u.plate.rgb, u.edge.rgb, q(smoothstep(u.bandPlate, 0.0, s), 2.0, sh));
         c = mix(c, u.line.rgb, edgeMask(-s, 3.0, 3.0, sh) * 0.4);
+        if (s > u.bandPlate * 0.6) c = rimLight(c, u.line.rgb, u.shadow.rgb, sh);
     } else {
         c = mix(ground, u.line.rgb, edgeMask(s, 1.2, 1.2, sh) * 0.6);
     }
     float3 freeColor = mix(u.edge.rgb, u.line.rgb, 0.45 + 0.35 * puff);
     return mix(c, freeColor, free * 0.95);
+}
+
+/// One of five flat tones for a point `v` (in radii) on a round crown lit from the upper left.
+static float3 crownTone(float2 v, float leaf, float id, bool covered, constant CompositeUniforms& u) {
+    float3 n = float3(v, sqrt(max(0.0, 1.0 - dot(v, v))));
+    float light = dot(n, float3(-0.42, -0.62, 0.66)) + leaf * 0.17 + (id - 0.5) * 0.24;
+    if (covered) light -= 0.45;
+    if (light < 0.08) return mix(u.shadow.rgb, u.far.rgb, 0.3);
+    if (light < 0.42) return mix(u.shadow.rgb, u.far.rgb, 0.72);
+    if (light < 0.74) return mix(u.far.rgb, u.near.rgb, 0.3 * id);
+    if (light < 0.98) return u.near.rgb;
+    // By night the accent is moonlight: only a hint of it reaches the leaves.
+    return mix(u.near.rgb, u.accent.rgb, 0.5 - 0.42 * u.nightness);
+}
+
+/// Pixel-art treetops: round crowns that overlap from back to front, each lit
+/// from the upper left in five flat tones with a leafy edge. A gust crossing
+/// the forest nudges whole crowns one cell over.
+static float3 crowns(thread const Shade& sh, constant CompositeUniforms& u) {
+    const float grid = 32.0;
+    float2 home = floor(sh.pt / grid);
+    float leaf = snoise(sh.cell / 2.6);
+    float front = -1e9, cover = -1e9, id = 0.0;
+    float2 v = float2(0.0);
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float2 cc = home + float2(x, y);
+            float h = hash21(cc);
+            float2 at = (cc + 0.2 + 0.6 * float2(h, hash21(cc + float2(4096.0, 0.0)))) * grid;
+            at.x += step(0.72, sin(sh.t * 1.3 - (at.x + at.y * 0.4) / 110.0 + h * 1.5)) * u.pixelCell;
+            float radius = grid * (0.66 + 0.24 * fract(h * 57.0));
+            float2 d = sh.pt - at;
+            float gap = length(d) - radius - leaf * 2.6;
+            if (gap <= 0.0 && at.y > front) { front = at.y; v = d / radius; id = fract(h * 91.0); }
+            // Crowns nearer the viewer shade the ones behind them.
+            if (gap > 0.0 && gap < u.pixelCell * 1.5) cover = max(cover, at.y);
+        }
+    }
+    if (front < -1e8) return u.shadow.rgb;
+    return crownTone(v, leaf, id, cover > front, u);
 }
 
 static float3 shadeClearing(thread const Shade& sh, constant CompositeUniforms& u) {
@@ -465,6 +557,7 @@ static float3 shadeClearing(thread const Shade& sh, constant CompositeUniforms& 
         col = mix(col, u.line.rgb, edgeMask(s, 3.0, 3.0, sh) * 0.5);
         return col;
     }
+    if (sh.pixel && u.iso == 0) return mix(crowns(sh, u), u.line.rgb, step(s, u.pixelCell) * (0.6 - 0.45 * u.nightness));
     // Tree crowns: cellular blobs swaying in the wind.
     float2 sway = float2(sin(t * 0.6 + pt.y / 200.0), cos(t * 0.5 + pt.x / 230.0)) * 1.5;
     float2 qp = (pt + sway) / 34.0;
@@ -703,10 +796,56 @@ static float3 isoGround(Tiles tiles, IsoHit hit, float2 l, float2 w, thread cons
     return mix(c, u.line.rgb, edgeMask(edge, u.bandLine * 0.45 * breathe, 1.0, sh));
 }
 
+/// Pixel-art forest seen from the side: every tree is a round crown on a short
+/// trunk, standing on the ground and hiding what is behind it. No crown rises
+/// above u.top or leans into the clearing, so labels keep their room.
+static float3 isoForest(Tiles tiles, float2 W0, float f, float fs, thread const Shade& sh, constant CompositeUniforms& u) {
+    float cell = u.pixelCell;
+    float size = clamp(u.top * 0.56, 5.0, 15.0);
+    float grid = size * 1.6;
+    float lift = u.top - size * 1.1;
+    float leaf = snoise(sh.cell / 2.6);
+    float3 floorColor = mix(u.shadow.rgb, u.far.rgb, 0.3 + 0.22 * step(0.3, leaf));
+    float3 ground = f <= 0.0 ? mix(u.plate.rgb, u.shadow.rgb, q(smoothstep(-22.0, 0.0, fs), 3.0, sh) * 0.45) : floorColor;
+    float front = -1e9, cover = -1e9, id = 0.0, shade = 0.0;
+    float2 v = float2(0.0);
+    bool trunk = false;
+    float2 home = floor((W0 + lift + u.seedOffset) / grid);
+    for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+            float2 cc = home + float2(x, y);
+            float h = hash21(cc);
+            float2 at = (cc + 0.2 + 0.6 * float2(h, hash21(cc + float2(4096.0, 0.0)))) * grid - u.seedOffset;
+            // From the tree's foot to this point, on screen, in points; up is negative.
+            float2 d = float2((W0.x - W0.y) - (at.x - at.y), (W0.x + W0.y - at.x - at.y) * 0.5);
+            float radius = size * (0.78 + 0.22 * fract(h * 57.0));
+            if (abs(d.x) > radius + cell * 3.0 || d.y > cell * 3.0 + radius || d.y < -u.top - cell * 3.0) continue;
+            if (tileF(tiles, floor((at - u.origin) / u.tile), u) < radius * 0.75) continue;
+            float depth = at.x + at.y;
+            shade = max(shade, step(length(d / float2(radius, radius * 0.5) - float2(0.35, 0.2)), 1.0));
+            if (abs(d.x) < cell && d.y <= 0.0 && d.y > -lift && depth > front) { front = depth; trunk = true; }
+            d.y += lift;
+            d.x -= step(0.72, sin(sh.t * 1.3 - depth / 110.0 + h * 1.5)) * cell;
+            float gap = length(d) - radius - min(leaf * 2.2, 0.0);
+            if (gap <= 0.0 && depth > front) { front = depth; trunk = false; v = d / radius; id = fract(h * 91.0); }
+            if (gap > 0.0 && gap < cell * 1.5) cover = max(cover, depth);
+        }
+    }
+    if (front < -1e8) return mix(ground, u.shadow.rgb, shade * 0.35);
+    if (trunk) return mix(u.shadow.rgb, float3(0.36, 0.25, 0.17), 0.45);
+    return crownTone(v, leaf, id, cover > front, u);
+}
+
 static float3 shadeIso(Tiles tiles, thread Shade& sh, float2 spx, constant CompositeUniforms& u) {
     float wind = sh.t;
     float2 p = spx / u.scale;
     float2 W0 = float2(p.y + p.x * 0.5, p.y - p.x * 0.5);
+    if (sh.pixel && u.generator == 2 && u.style != 2) {
+        float f = tileF(tiles, floor((W0 - u.origin) / u.tile), u);
+        sh.pt = W0 + u.seedOffset;
+        sh.s = f;
+        return fireflies(isoForest(tiles, W0, f, tileFs(tiles, W0, u), sh, u), sh, spx, u);
+    }
     IsoHit hit = isoCast(tiles, W0, wind, u);
     float2 w = W0 + float2(hit.y);
     float2 l = (w - u.origin) / u.tile - hit.c;
@@ -752,20 +891,27 @@ fragment float4 compositeFragment(FullscreenOut in [[stage_in]],
     float cellPx = u.pixelCell * u.scale;
     Shade sh;
     sh.pixel = cellPx >= 1.5;
-    float2 cell = sh.pixel ? floor(px / cellPx) : px;
+    // Pixel art draws one fragment per cell; upscaleFragment blows it up.
+    float2 cell = floor(px);
     float2 spx = sh.pixel ? (cell + 0.5) * cellPx : px;
-    sh.s = sampleS(detail, spx);
+    float texel = detailTexel(u);
+    sh.cell = cell;
+    sh.s = sampleS(detail, spx, texel);
+    sh.slope = 0.0;
+    if (sh.pixel && u.iso == 0 && sh.s > u.bandPlate && sh.s <= 0.0) {
+        sh.slope = (sampleS(detail, spx - 2.0 * cellPx, texel) - sampleS(detail, spx + 2.0 * cellPx, texel)) / (5.6 * u.pixelCell);
+    }
     sh.pt = spx / u.scale + u.seedOffset;
     float time = u.animate ? u.time : 0.0;
     // Pixel art moves in steps, like a sprite animation at 8 fps.
     sh.t = sh.pixel ? floor(time * 8.0) / 8.0 : time;
-    sh.dither = sh.pixel ? bayer4(cell) : 0.5;
+    sh.dither = sh.pixel ? 0.5 + 0.34 * snoise(cell / 2.9) : 0.5;
 
     float3 c;
     if (u.iso == 1) {
         c = shadeIso(tiles, sh, spx, u);
     } else if (u.generator == 1) {
-        float sShadow = sampleS(detail, spx - float2(14.0, 18.0) * u.scale);
+        float sShadow = sampleS(detail, spx - float2(14.0, 18.0) * u.scale, texel);
         c = fireflies(shadeCanopy(sh, sShadow, detail, u), sh, spx, u);
     } else if (u.generator == 2) {
         c = fireflies(shadeClearing(sh, u), sh, spx, u);
@@ -794,6 +940,28 @@ fragment float4 compositeFragment(FullscreenOut in [[stage_in]],
         c = o.rgb + c * (1.0 - o.a);
     }
     return float4(c * u.brightness, 1.0);
+}
+
+struct UpscaleUniforms {
+    float cellPx;
+    float brightness;
+    uint hasOverlay;
+    float pad;
+};
+
+/// Pixel art, one texel per cell, blown up to screen pixels. The overlay stays sharp.
+fragment float4 upscaleFragment(FullscreenOut in [[stage_in]],
+                                texture2d<half, access::read> scene [[texture(0)]],
+                                texture2d<float, access::sample> overlay [[texture(1)]],
+                                constant UpscaleUniforms& u [[buffer(0)]]) {
+    uint2 cell = min(uint2(in.position.xy / u.cellPx), uint2(scene.get_width() - 1, scene.get_height() - 1));
+    float3 c = float3(scene.read(cell).rgb);
+    if (u.hasOverlay) {
+        constexpr sampler lin(filter::linear, address::clamp_to_edge);
+        float4 o = overlay.sample(lin, in.uv);
+        c = o.rgb * u.brightness + c * (1.0 - o.a);
+    }
+    return float4(c, 1.0);
 }
 
 // ---------------------------------------------------------------- visitors
@@ -1345,10 +1513,10 @@ fragment float4 visitorFragment(VisitorOut in [[stage_in]],
                                 constant VisitorUniforms& vu [[buffer(1)]],
                                 texture2d<half, access::read> detail [[texture(0)]]) {
     bool pixel = vu.cellPx >= 1.5;
-    // Pixel art: sample at the centre of the screen-space cell, so sprites
-    // share the terrain's pixel grid instead of rotating their own.
+    // Pixel art draws one fragment per cell, so sprites share the terrain's
+    // pixel grid instead of rotating their own.
     float2 px = in.position.xy;
-    if (pixel) px = (floor(px / vu.cellPx) + 0.5) * vu.cellPx;
+    if (pixel) px *= vu.cellPx;
     float2 l = (px - in.center) / in.scale;
     float c0 = cos(-in.heading), s0 = sin(-in.heading);
     float2 p = float2(l.x * c0 - l.y * s0, l.x * s0 + l.y * c0);
@@ -1561,6 +1729,14 @@ fragment float4 visitorFragment(VisitorOut in [[stage_in]],
     }
     case 20: { // flower
         float3 col = fract(ph * 0.31) > 0.66 ? float3(0.99, 0.95, 0.95) : (fract(ph * 0.31) > 0.33 ? float3(0.99, 0.84, 0.3) : float3(0.97, 0.6, 0.75));
+        if (pixel && vu.cellPx <= 4.0 * in.scale) {
+            // Small cells: four petals placed cell by cell around a dark heart, lit from the upper left.
+            float2 o = l * in.scale / vu.cellPx;
+            float2 k = floor(abs(o));
+            if (k.x + k.y < 0.5) c = float4(0.86, 0.5, 0.14, 1.0);
+            else if (k.x + k.y < 1.5) c = float4(col * (o.x + o.y > 0.0 ? 0.84 : 1.0), 1.0);
+            break;
+        }
         for (int i = 0; i < 5; i++) {
             float a = float(i) * 1.2566 + ph;
             c = over(c, col, length(p - float2(cos(a), sin(a)) * 2.8) - 2.0, pixel);
@@ -1656,9 +1832,9 @@ fragment float4 visitorFragment(VisitorOut in [[stage_in]],
         float tower = max(abs(p.y + 8.5) - 8.5, abs(p.x) - mix(3.4, 2.4, k));
         float3 band = fract(-p.y / 5.5) < 0.5 ? float3(0.86, 0.22, 0.2) : float3(0.97, 0.96, 0.93);
         c = over(c, band * (p.x > 1.0 ? 0.84 : 1.0), tower, pixel);
-        c = over(c, float3(0.2, 0.2, 0.24), max(abs(p.y + 17.8) - 0.8, abs(p.x) - 3.4), pixel);
+        c = over(c, float3(0.2, 0.2, 0.24), max(abs(p.y + 17.8) - (pixel ? 1.1 : 0.8), abs(p.x) - 3.4), pixel);
         c = over(c, mix(float3(0.98, 0.86, 0.45), float3(1.0, 0.95, 0.6) * glowDiv, night), max(abs(p.y + 20.0) - 1.4, abs(p.x) - 1.9), pixel);
-        float roof = max(max(p.y + 21.4, -(p.y + 24.6)), abs(p.x) - 2.7 * clamp((p.y + 24.6) / 3.2, 0.0, 1.0));
+        float roof = max(max(p.y + 21.4, -(p.y + 24.6)), abs(p.x) - 2.7 * (pixel ? 1.0 : clamp((p.y + 24.6) / 3.2, 0.0, 1.0)));
         c = over(c, float3(0.72, 0.18, 0.17), roof, pixel);
         break;
     }

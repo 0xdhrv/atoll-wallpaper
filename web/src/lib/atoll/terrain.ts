@@ -53,7 +53,7 @@ export const DEFAULT_SETTINGS: ThemeSettings = {
   cloudCover: 18,
   visitors: true,
   pixelArt: true,
-  pixelSize: 4,
+  pixelSize: 3,
   iso: false,
   height: 24,
 };

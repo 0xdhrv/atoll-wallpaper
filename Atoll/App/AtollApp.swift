@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
-        if DebugRender.runIfRequested() { return }
+        if DebugRender.runIfRequested() || DebugRender.runMCPIfRequested(model: model) { return }
         #endif
         NSApp.setActivationPolicy(.accessory)
         model.start()

@@ -55,6 +55,23 @@ final class LightingTests: XCTestCase {
         }
     }
 
+    func testLightTintsWithoutPassingThroughGreen() throws {
+        let themes = try shippedThemes()
+        let beach = try XCTUnwrap(themes.first { $0.id == "beach" })
+        for phase in [LightPhase.dawn, .dusk] {
+            let sea = beach.palette(for: phase).far.oklab
+            XCTAssertTrue((190...300).contains(sea.hue), "\(phase) sea hue \(sea.hue)")
+            XCTAssertGreaterThan(sea.chroma, 0.05)
+        }
+        // Wheat stays gold or turns brown at night, and its clouds take no sea glow.
+        let wheat = ThemeDefinition(id: "wheat", name: "Wheat", generator: .canopy, palette: ThemePalette(
+            plate: RGB(hex: "#6A6880")!, edge: RGB(hex: "#9390A8")!, line: RGB(hex: "#F4EEF2")!, near: RGB(hex: "#DDB45A")!,
+            far: RGB(hex: "#B98A3C")!, accent: RGB(hex: "#F2D78A")!, shadow: RGB(hex: "#5A3A34")!))
+        let night = wheat.palette(for: .night)
+        XCTAssertTrue((40...100).contains(night.far.oklab.hue), "\(night.far.oklab.hue)")
+        XCTAssertLessThan(night.line.oklab.chroma, 0.05)
+    }
+
     func testNightIsDarkerThanDay() throws {
         for theme in try shippedThemes() {
             let day = theme.palette(for: .day), night = theme.palette(for: .night)

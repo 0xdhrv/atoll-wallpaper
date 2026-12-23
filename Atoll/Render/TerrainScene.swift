@@ -17,12 +17,14 @@ final class TerrainScene {
     private(set) var params: TerrainParams
 
     private var animator = TerrainAnimator()
-    private var rects: [IconRect] = []
+    private(set) var rects: [IconRect] = []
     private var items: [String: DesktopItem] = [:]
     private var itemCount = 0
 
     private var fieldTex: MTLTexture?
     private var detailTex: MTLTexture?
+    /// Pixel art draws here first, one texel per cell.
+    private var cellsTex: MTLTexture?
     private var overlayTex: MTLTexture?
     /// Isometric view: coast distance at each world tile's centre.
     private var tilesTex: MTLTexture?
@@ -95,7 +97,6 @@ final class TerrainScene {
         self.settings = settings
         self.params = terrainParams(theme: theme, settings: settings, screen: screen, itemCount: 0)
         animator.slideThreshold = 120 * Double(screen.scale)
-        allocateTextures()
     }
 
     var pixelSize: CGSize { screen.pixelSize }
@@ -108,7 +109,7 @@ final class TerrainScene {
         self.screen = screen
         animator.slideThreshold = 120 * Double(screen.scale)
         recomputeParams()
-        if resized { allocateTextures() }
+        if resized { overlayTex = nil }
         needsBake = true
         needsOverlay = true
     }
@@ -284,27 +285,51 @@ final class TerrainScene {
 
     // MARK: - Textures
 
-    private func allocateTextures() {
-        let w = max(1, Int(pixelSize.width)), h = max(1, Int(pixelSize.height))
-        let fd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: (w + 3) / 4, height: (h + 3) / 4, mipmapped: false)
-        fd.usage = [.shaderRead, .shaderWrite]
-        fd.storageMode = .private
-        fieldTex = ctx.device.makeTexture(descriptor: fd)
-        let dd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: w, height: h, mipmapped: false)
-        dd.usage = [.shaderRead, .shaderWrite]
-        dd.storageMode = .private
-        detailTex = ctx.device.makeTexture(descriptor: dd)
-        overlayTex = nil
-        needsBake = true
-        needsOverlay = true
+    /// Pixels per texel of the coast and, in pixel art, of the picture: one
+    /// texel per cell, since every pixel of a cell looks the same.
+    private var texelPixels: Double { pixelCellPixels > 0 ? Double(pixelCellPixels) : 1 }
+    /// Pixels per texel of the coarse coast field.
+    private var fieldTexelPixels: Double { max(4, texelPixels) }
+
+    /// Makes the textures the screen size and pixel size call for.
+    private func prepareTextures() {
+        func fit(_ texture: inout MTLTexture?, texel: Double, format: MTLPixelFormat, usage: MTLTextureUsage) -> Bool {
+            let w = max(1, Int((Double(pixelSize.width) / texel).rounded(.up)))
+            let h = max(1, Int((Double(pixelSize.height) / texel).rounded(.up)))
+            if let texture, texture.width == w, texture.height == h { return false }
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+            d.usage = usage
+            d.storageMode = .private
+            texture = ctx.device.makeTexture(descriptor: d)
+            return true
+        }
+        let field = fit(&fieldTex, texel: fieldTexelPixels, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        let detail = fit(&detailTex, texel: texelPixels, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        if field || detail { needsBake = true }
+        if texelPixels > 1 {
+            _ = fit(&cellsTex, texel: texelPixels, format: ctx.sceneFormat, usage: [.renderTarget, .shaderRead])
+        } else {
+            cellsTex = nil
+        }
     }
 
     // MARK: - Encoding
+
+    /// The 8 fps step a pixel-art scene is on: every frame within one step
+    /// looks the same, so it need not be drawn again. Nil while something
+    /// has to move on every frame.
+    func heldBeat(at time: Double) -> Double? {
+        guard texelPixels > 1, steering == nil, !needsBake, !needsOverlay, !bakedWhileAnimating, !isAnimating(at: time) else { return nil }
+        return Self.beat(time)
+    }
+
+    private static func beat(_ time: Double) -> Double { (time * 8).rounded(.down) / 8 }
 
     /// Draws the scene into `target` (same pixel size as the screen).
     func encode(into target: MTLTexture, commandBuffer: MTLCommandBuffer, time: Double, animateWater: Bool) {
         let animating = animator.isAnimating(at: time)
         ripples.removeAll { time - $0.start >= $0.life }
+        prepareTextures()
         if needsBake || animating || bakedWhileAnimating {
             bake(commandBuffer: commandBuffer, time: time)
             bakedWhileAnimating = animating
@@ -316,13 +341,18 @@ final class TerrainScene {
             needsOverlay = false
         }
 
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass), let detailTex else { return }
+        func pass(_ texture: MTLTexture) -> MTLRenderCommandEncoder? {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = texture
+            pass.colorAttachments[0].loadAction = .dontCare
+            pass.colorAttachments[0].storeAction = .store
+            return commandBuffer.makeRenderCommandEncoder(descriptor: pass)
+        }
+        guard let detailTex, var enc = pass(cellsTex ?? target) else { return }
 
         var u = compositeUniforms(time: time, animate: animateWater)
+        // Pixel art gets the overlay while it is blown up, so text stays sharp.
+        if cellsTex != nil { u.hasOverlay = 0 }
         enc.setRenderPipelineState(ctx.composite)
         enc.setFragmentTexture(detailTex, index: 0)
         enc.setFragmentTexture(overlayTex ?? detailTex, index: 1)
@@ -344,7 +374,19 @@ final class TerrainScene {
         enc.setFragmentBytes(&gpuMoss, length: MemoryLayout<MossGPU>.stride * gpuMoss.count, index: 2)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
-        encodeVisitors(enc, time: time)
+        encodeSprites(enc, spriteInstances(time: time))
+
+        if let cellsTex {
+            enc.endEncoding()
+            guard let full = pass(target) else { return }
+            enc = full
+            var up = UpscaleUniforms(cellPx: pixelCellPixels, brightness: u.brightness, hasOverlay: overlayTex == nil ? 0 : 1)
+            enc.setRenderPipelineState(ctx.upscale)
+            enc.setFragmentTexture(cellsTex, index: 0)
+            enc.setFragmentTexture(overlayTex ?? cellsTex, index: 1)
+            enc.setFragmentBytes(&up, length: MemoryLayout<UpscaleUniforms>.stride, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
 
         if !outlines.isEmpty {
             var gpu = outlines.map { OutlineGPU(rect: SIMD4(Float($0.minX), Float($0.minY), Float($0.width), Float($0.height))) }
@@ -380,7 +422,7 @@ final class TerrainScene {
             size: SIMD2(Float(pixelSize.width), Float(pixelSize.height)),
             hasOverlay: overlayTex == nil ? 0 : 1,
             animate: animate ? 1 : 0,
-            pixelCell: Float(settings.pixelCell),
+            pixelCell: Float(pixelCellPoints),
             rippleCount: UInt32(ripples.count),
             nightness: Float(lighting.nightness),
             golden: Float(lighting.golden),
@@ -421,7 +463,8 @@ final class TerrainScene {
             : ctx.device.makeBuffer(bytes: &gpu, length: MemoryLayout<ShapeGPU>.stride * gpu.count, options: .storageModeShared)
         var bu = BakeUniforms(
             count: UInt32(gpu.count), scale: Float(screen.scale), distance: Float(params.distance),
-            amp: Float(params.windingAmplitude), k: Float(params.smoothingK), corner: Float(params.cornerRadius), texelPixels: 4
+            amp: Float(params.windingAmplitude), k: Float(params.smoothingK), corner: Float(params.cornerRadius),
+            texelPixels: Float(fieldTexelPixels)
         )
         enc.setComputePipelineState(ctx.bakeField)
         enc.setTexture(fieldTex, index: 0)
@@ -431,7 +474,7 @@ final class TerrainScene {
 
         var du = DetailUniforms(
             scale: Float(screen.scale), amp: Float(params.windingAmplitude), seedOffset: seedOffset(),
-            generator: theme.generator.gpuIndex, texelPixels: 4
+            generator: theme.generator.gpuIndex, texelPixels: Float(fieldTexelPixels), detailPixels: Float(texelPixels)
         )
         enc.setComputePipelineState(ctx.bakeDetail)
         enc.setTexture(fieldTex, index: 0)
@@ -579,7 +622,7 @@ final class TerrainScene {
     private func isoGrid() -> IsoGrid {
         let scale = Double(screen.scale)
         return IsoGrid(size: CGSize(width: Double(pixelSize.width) / scale, height: Double(pixelSize.height) / scale),
-                       cell: params.pixelCell, height: settings.height, generator: theme.generator)
+                       cell: pixelCellPoints, height: settings.height, generator: theme.generator)
     }
 
     /// Coast distance in points before noise at a screen pixel. In the
@@ -710,18 +753,28 @@ final class TerrainScene {
         return v
     }
 
-    /// Pixel-art cell in pixels, or 0 when drawing smooth.
-    var pixelCellPixels: Float { Float(settings.pixelCell * Double(screen.scale)) }
+    /// Pixel-art cell in whole pixels, so every cell is the same size at any scale; 0 when drawing smooth.
+    var pixelCellPixels: Float {
+        let cell = (settings.pixelCell * Double(screen.scale)).rounded()
+        return cell > 1 ? Float(cell) : 0
+    }
 
-    private func encodeVisitors(_ enc: MTLRenderCommandEncoder, time: Double) {
+    /// That cell in points.
+    private var pixelCellPoints: Double { Double(pixelCellPixels) / Double(screen.scale) }
+
+    /// Scenery, landmarks, boats, steam and visitors, in drawing order.
+    private func spriteInstances(time: Double) -> [VisitorGPU] {
         steams.removeAll { time - $0.start >= Self.steamLife }
         guard !visitors.isEmpty || !decorations.isEmpty || !features.landmarks.isEmpty || !features.ferries.isEmpty || !steams.isEmpty
-        else { return }
+        else { return [] }
         let cell = Double(pixelCellPixels)
         let pixel = cell >= 1.5
         let scale = Double(screen.scale)
         let iso = iso
         let lift = spriteLift()
+        // Pixel art steps everything on the same beat, so the frames in between can be skipped.
+        let sway = pixel ? (time * 4).rounded(.down) / 4 : time
+        let beat = pixel ? Self.beat(time) : time
         // Models need more pixel-art cells than flat sprites to read as 3D.
         let modelBase = pixel ? 1.9 : 1.3
         func snap(_ p: CGPoint) -> CGPoint {
@@ -747,7 +800,7 @@ final class TerrainScene {
         var sprites: [(y: Double, gpu: VisitorGPU)] = decorations.map { d in
             // The phase seeds each piece's shape and colour; only palms and reeds sway over time.
             let phase = d.kind == .palm || d.kind == .reed
-                ? (pixel ? ((time + d.phase) * 4).rounded(.down) / 4 : time + d.phase)
+                ? sway + d.phase
                 : d.phase
             let gpu = sprite(at: d.position, heading: d.kind.rotates ? d.rotation : 0, phase: phase,
                              half: d.kind.size * d.scale * 1.5 * (pixel ? 1.4 : 1), kind: d.kind.gpuIndex,
@@ -765,7 +818,7 @@ final class TerrainScene {
             }
             let phase: Double
             switch l.kind {
-            case .lighthouse, .volcano, .bottle: phase = pixel ? ((time + l.phase) * 4).rounded(.down) / 4 : time + l.phase
+            case .lighthouse, .volcano, .bottle: phase = sway + l.phase
             default: phase = l.phase
             }
             // Bridges and stones keep the line they were laid on; the rest stand upright.
@@ -783,9 +836,9 @@ final class TerrainScene {
             sprites.append((Double(p.y), gpu))
         }
         for route in features.ferries {
-            let (p, h) = route.position(at: time, scale: scale)
+            let (p, h) = route.position(at: beat, scale: scale)
             let heading = pixel ? (h / (.pi / 4)).rounded() * (.pi / 4) : h
-            let gpu = sprite(at: p, heading: heading, phase: pixel ? (time * 8).rounded(.down) / 8 : time,
+            let gpu = sprite(at: p, heading: heading, phase: beat,
                              half: LandmarkKind.ferry.size * (pixel ? 1.4 : 1), kind: LandmarkKind.ferry.gpuIndex,
                              z: LandmarkKind.ferry.isoHeight, floats: false, size: 1, alpha: 1)
             sprites.append((Double(p.y), gpu))
@@ -807,16 +860,23 @@ final class TerrainScene {
             sprites.append((iso ? Double(v.position.y) : .infinity, gpu))
         }
         if iso { sprites.sort { $0.y < $1.y } }
-        var gpu = sprites.map(\.gpu)
-        var vu = VisitorUniforms(viewport: SIMD2(Float(pixelSize.width), Float(pixelSize.height)), cellPx: pixelCellPixels,
+        return sprites.map(\.gpu)
+    }
+
+    private func encodeSprites(_ enc: MTLRenderCommandEncoder, _ sprites: [VisitorGPU]) {
+        guard !sprites.isEmpty else { return }
+        // Whole cells can reach a little past the edge of the screen.
+        let viewport = cellsTex.map { SIMD2(Float($0.width), Float($0.height)) * pixelCellPixels }
+            ?? SIMD2(Float(pixelSize.width), Float(pixelSize.height))
+        var vu = VisitorUniforms(viewport: viewport, cellPx: pixelCellPixels,
                                  nightness: Float(lighting.nightness), iso: iso ? 1 : 0)
         enc.setRenderPipelineState(ctx.visitors)
         // The lighthouse beam lights water only, never a label's plate.
         if let detailTex { enc.setFragmentTexture(detailTex, index: 0) }
-        enc.setVertexBytes(&gpu, length: MemoryLayout<VisitorGPU>.stride * gpu.count, index: 0)
+        enc.setVertexBytes(sprites, length: MemoryLayout<VisitorGPU>.stride * sprites.count, index: 0)
         enc.setVertexBytes(&vu, length: MemoryLayout<VisitorUniforms>.stride, index: 1)
         enc.setFragmentBytes(&vu, length: MemoryLayout<VisitorUniforms>.stride, index: 1)
-        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: gpu.count)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: sprites.count)
     }
 
     // MARK: - Offscreen

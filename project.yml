@@ -25,6 +25,7 @@ targets:
         excludes:
           - "Core/**"
           - "Themes/**"
+          - "Skills/**"
           - "Render/Shaders/**"
           - "Resources/AppIcon.icon"
           - "Resources/DmgBackground.svg"
@@ -32,6 +33,9 @@ targets:
       - path: Atoll/Render/Shaders/Terrain.msl
         buildPhase: resources
       - path: Atoll/Themes
+        type: folder
+        buildPhase: resources
+      - path: Atoll/Skills
         type: folder
         buildPhase: resources
       # Icon Composer document. Xcode renders the Liquid Glass icon for macOS 26+

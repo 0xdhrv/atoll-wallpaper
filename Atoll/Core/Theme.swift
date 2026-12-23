@@ -161,6 +161,16 @@ public struct ThemeBands: Codable, Hashable, Sendable {
         self.near = near
     }
 
+    /// Edges left out of a scene file take their defaults.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            plate: try c.decodeIfPresent(Double.self, forKey: .plate) ?? -12,
+            line: try c.decodeIfPresent(Double.self, forKey: .line) ?? 8,
+            near: try c.decodeIfPresent(Double.self, forKey: .near) ?? 60
+        )
+    }
+
     public static let standard = ThemeBands()
 }
 
@@ -352,7 +362,7 @@ public struct ThemeSettings: Codable, Hashable, Sendable {
     public var visitors: Bool = true
     public var pixelArt: Bool = true
     /// Points per pixel-art pixel, 2–8.
-    public var pixelSize: Double = 4
+    public var pixelSize: Double = 3
     /// Isometric view: raised tile islands and 3D visitors.
     public var iso: Bool = false
     /// Isometric island, cloud or tree height in points, 8–32.

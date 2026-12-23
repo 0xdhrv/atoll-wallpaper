@@ -1,4 +1,5 @@
 import AtollCore
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -8,11 +9,14 @@ final class MCPDispatchTests: XCTestCase {
         MCPDispatcher(
             info: MCPServerInfo(name: "atoll", title: "Atoll", version: "test", instructions: "Hi"),
             tools: [MCPTool(name: "echo", title: "Echo", description: "Echoes", inputSchema: ["type": "object"], readOnly: true)],
+            skills: [Self.skill],
             call: { name, args in
                 args["fail"]?.bool == true ? .error("nope") : .text("\(name) \(args["say"]?.string ?? "")")
             }
         )
     }
+
+    private static let skill = MCPSkill(markdown: "---\nname: draw\ndescription: Draws: well\n---\n\n# Draw\n\nSteps — one.\n")!
 
     private func send(_ message: JSONValue) async throws -> JSONValue? {
         let body = try JSONEncoder().encode(message)
@@ -50,6 +54,45 @@ final class MCPDispatchTests: XCTestCase {
 
         let failed = try await send(["jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": ["name": "echo", "arguments": ["fail": true]]])
         XCTAssertEqual(failed?["result"]?["isError"], true)
+    }
+
+    func testSkillIsServedEveryWay() async throws {
+        let hello = try await send(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": [:]])
+        let caps = hello?["result"]?["capabilities"]
+        XCTAssertNotNil(caps?["resources"])
+        XCTAssertNotNil(caps?["prompts"])
+        XCTAssertNotNil(caps?["extensions"]?["io.modelcontextprotocol/skills"])
+
+        let list = try await send(["jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": [:]])
+        let entry = try XCTUnwrap(list?["result"]?["skills"]?.array?.first)
+        XCTAssertEqual(entry["uri"], "skill://draw/SKILL.md")
+        XCTAssertEqual(entry["frontmatter"], ["name": "draw", "description": "Draws: well"])
+
+        let one = try await send(["jsonrpc": "2.0", "id": 3, "method": "skills/get", "params": ["uri": "skill://draw/SKILL.md"]])
+        XCTAssertEqual(one?["result"]?["skill"], entry)
+
+        let read = try await send(["jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": ["uri": "skill://draw/SKILL.md"]])
+        let text = try XCTUnwrap(read?["result"]?["contents"]?.array?.first?["text"]?.string)
+        XCTAssertEqual(text, Self.skill.markdown)
+        let file = entry["resources"]?.array?.first
+        XCTAssertEqual(file?["size"]?.number, Double(text.utf8.count))
+        XCTAssertEqual(file?["digest"]?.string, "sha256:" + SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined())
+
+        let resources = try await send(["jsonrpc": "2.0", "id": 5, "method": "resources/list"])
+        XCTAssertEqual(resources?["result"]?["resources"]?.array?.first?["mimeType"], "text/markdown")
+
+        let prompt = try await send(["jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": ["name": "draw", "arguments": ["idea": "a red lake"]]])
+        let said = try XCTUnwrap(prompt?["result"]?["messages"]?.array?.first?["content"]?["text"]?.string)
+        XCTAssertTrue(said.contains("a red lake"))
+        XCTAssertTrue(said.contains("# Draw"))
+        XCTAssertFalse(said.contains("name: draw"))
+    }
+
+    func testUnknownSkillsAreInvalidParams() async throws {
+        for (method, params) in [("skills/get", ["uri": "skill://x/SKILL.md"]), ("resources/read", ["uri": "skill://x/SKILL.md"]), ("prompts/get", ["name": "x"])] as [(String, JSONValue)] {
+            let r = try await send(["jsonrpc": "2.0", "id": 1, "method": .string(method), "params": params])
+            XCTAssertEqual(r?["error"]?["code"], -32602, method)
+        }
     }
 
     func testUnknownToolAndMethodAreProtocolErrors() async throws {

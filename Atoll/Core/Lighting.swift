@@ -156,20 +156,14 @@ public func lighting(at date: Date, calendar: Calendar = .current) -> Lighting {
 
 // MARK: - Palettes per phase
 
-private func shiftHue(_ c: OKLab, toward target: Double, by t: Double) -> Double {
-    var d = (target - c.hue).truncatingRemainder(dividingBy: 360)
-    if d > 180 { d -= 360 }
-    if d < -180 { d += 360 }
-    return c.hue + d * t
-}
-
-/// Re-lights one colour: scales lightness and chroma, and pulls the hue part of
-/// the way toward the light's own hue.
+/// Re-lights one colour: scales lightness and chroma, then tints it part of the way
+/// toward the light. Tinting, not turning the hue: blue on its way to orange would
+/// pass through green. Some of the colour's own strength always stays.
 private func relight(_ rgb: RGB, L: Double, C: Double, hue: Double, pull: Double) -> RGB {
     let c = rgb.oklab
-    // Near-grey colours have no meaningful hue; let them take the light's.
-    let h = c.chroma < 0.02 ? hue : shiftHue(c, toward: hue, by: pull)
-    return RGB(oklab: OKLab(L: c.L * L, chroma: c.chroma * C, hue: h))
+    let own = c.chroma * C
+    let mixed = OKLab(L: c.L * L, chroma: own, hue: c.hue).mixed(with: OKLab(L: c.L * L, chroma: 0.1 * C, hue: hue), pull)
+    return RGB(oklab: OKLab(L: c.L * L, chroma: max(mixed.chroma, own * 0.7), hue: mixed.hue))
 }
 
 private func lit(_ p: ThemePalette, plateL: Double, waterL: Double, C: Double, hue: Double, pull: Double,
@@ -204,22 +198,25 @@ extension ThemeDefinition {
     public func palette(for phase: LightPhase) -> ThemePalette {
         let base = palette
         let derived: ThemePalette
+        // Among trees the accent is a sunlit leaf, not a sparkle, so low sun warms it instead of replacing it.
+        let leaves = generator == .clearing && style != .dunes
         switch phase {
         case .day:
             return base
         case .dawn:
             derived = lit(base, plateL: 0.94, waterL: 0.9, C: 0.95, hue: 15, pull: 0.16,
                           line: relight(base.line, L: 0.98, C: 1, hue: 20, pull: 0.5),
-                          accent: RGB(oklab: OKLab(L: 0.9, chroma: 0.07, hue: 60)))
+                          accent: leaves ? relight(base.accent, L: 1, C: 1, hue: 60, pull: 0.3) : RGB(oklab: OKLab(L: 0.9, chroma: 0.07, hue: 60)))
         case .dusk:
             derived = lit(base, plateL: 0.86, waterL: 0.78, C: 1.05, hue: 45, pull: 0.25,
                           line: relight(base.line, L: 0.95, C: 1, hue: 55, pull: 0.6),
-                          accent: RGB(oklab: OKLab(L: 0.86, chroma: 0.13, hue: 75)))
+                          accent: leaves ? relight(base.accent, L: 0.95, C: 1.1, hue: 75, pull: 0.5) : RGB(oklab: OKLab(L: 0.86, chroma: 0.13, hue: 75)))
         case .night:
             if let dusk { return ensurePlateContrast(dusk) }
             derived = lit(base, plateL: 0.66, waterL: 0.5, C: 0.6, hue: 255, pull: 0.35,
-                          // Foam glows faintly cyan at night; stars are warm white.
-                          line: RGB(oklab: OKLab(L: 0.8, chroma: 0.09, hue: 195)),
+                          // Foam glows faintly cyan at night, clouds and tree shadows don't; stars are warm white.
+                          line: generator == .shore ? RGB(oklab: OKLab(L: 0.8, chroma: 0.09, hue: 195))
+                              : relight(base.line, L: generator == .canopy ? 0.8 : 0.5, C: 0.6, hue: 255, pull: 0.35),
                           accent: RGB(oklab: OKLab(L: 0.95, chroma: 0.04, hue: 90)))
         }
         return ensurePlateContrast(derived)

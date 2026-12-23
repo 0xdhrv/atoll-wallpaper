@@ -137,6 +137,10 @@ function compile(gl: WebGL2RenderingContext, vert: string, frag: string): Progra
 interface Target {
   tex: WebGLTexture;
   fbo: WebGLFramebuffer;
+  w: number;
+  h: number;
+  /** Screen pixels per texel: one pixel-art cell, or 1 when smooth. */
+  texel: number;
 }
 
 export class AtollEngine {
@@ -144,7 +148,7 @@ export class AtollEngine {
   private bake!: Program;
   private isoBake!: Program;
   /** World tile grid for the isometric view. */
-  private tiles: (Target & { w: number; h: number }) | undefined;
+  private tiles: Target | undefined;
   private composite!: Program;
   private sprite!: Program;
   private present!: Program;
@@ -198,6 +202,8 @@ export class AtollEngine {
   private bakedWhileAnimating = false;
   private pendingSettle = false;
   private dirty = true;
+  /** The pixel-art step on the canvas. */
+  private shownBeat = -1;
   private fadeStart = -1;
   private hasFrame = false;
   private lastTime = 0;
@@ -243,7 +249,7 @@ export class AtollEngine {
     this.vao = gl.createVertexArray();
   }
 
-  private target(w = this.pxW, h = this.pxH): Target {
+  private target(w: number, h: number, texel = 1): Target {
     const gl = this.gl;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -255,7 +261,7 @@ export class AtollEngine {
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    return { tex, fbo };
+    return { tex, fbo, w, h, texel };
   }
 
   private release(t?: Target) {
@@ -264,13 +270,34 @@ export class AtollEngine {
     this.gl.deleteFramebuffer(t.fbo);
   }
 
+  /** A pixel-art cell in whole screen pixels, so every cell is the same size; 0 when smooth. */
+  private get cellPx(): number {
+    const cell = Math.round((this.params?.pixelCell ?? 0) * this.scale);
+    return cell > 1 ? cell : 0;
+  }
+
+  /** That cell in points. */
+  private get cellPt(): number {
+    return this.cellPx / this.scale;
+  }
+
+  /** `t` if it fits the screen and pixel size, else a fresh target. Pixel art gets one texel per cell. */
+  private fit(t?: Target): Target {
+    const texel = this.cellPx || 1;
+    const w = Math.ceil(this.pxW / texel);
+    const h = Math.ceil(this.pxH / texel);
+    if (t && t.w === w && t.h === h && t.texel === texel) return t;
+    this.release(t);
+    return this.target(w, h, texel);
+  }
+
   private allocate() {
     this.release(this.detail);
     this.release(this.current);
     this.release(this.previous);
-    this.detail = this.target();
-    this.current = this.target();
-    this.previous = this.target();
+    this.detail = this.fit();
+    this.current = this.fit();
+    this.previous = this.fit();
   }
 
   /** Sizes the canvas. `ptScale` is CSS pixels per point; the virtual screen follows. */
@@ -446,7 +473,7 @@ export class AtollEngine {
 
   /** Tile size, heights, world grid and clamped params for the isometric view. */
   private isoGeometry() {
-    const cell = this.params.pixelCell;
+    const cell = this.cellPt;
     const tile = isoTile(cell);
     const { top, beach, slab, maxH } = isoHeights(this.settings.height, cell, this.theme.generator);
     const params = isoParams(this.params, tile);
@@ -691,10 +718,30 @@ export class AtollEngine {
       this.steams.length > 0 ||
       this.bottleArrivals.size > 0;
     if (!moving && !this.dirty && !this.needsBake && !this.bakedWhileAnimating) return;
+    // Pixel art moves on an 8 fps beat: the canvas keeps its picture in between.
+    const beat = Math.floor(now * 8);
+    const everyFrame =
+      !this.cellPx ||
+      this.dirty ||
+      this.needsBake ||
+      this.bakedWhileAnimating ||
+      animating ||
+      fading ||
+      this.fadeStart >= 0 ||
+      this.ripples.length > 0 ||
+      this.steams.length > 0 ||
+      !!this.steering ||
+      !!this.steerTarget;
+    if (!everyFrame && beat === this.shownBeat) return;
+    this.shownBeat = beat;
     this.dirty = false;
     const gl = this.gl;
+    const detail = this.detail;
+    this.detail = this.fit(detail);
+    if (this.detail !== detail) this.needsBake = true;
+    this.current = this.fit(this.current);
     gl.bindVertexArray(this.vao);
-    gl.viewport(0, 0, this.pxW, this.pxH);
+    gl.viewport(0, 0, this.current.w, this.current.h);
     gl.disable(gl.BLEND);
 
     if (this.needsBake || animating || this.bakedWhileAnimating) {
@@ -713,6 +760,7 @@ export class AtollEngine {
     this.encodeSprites(now);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.pxW, this.pxH);
     gl.disable(gl.BLEND);
     const p = this.present;
     gl.useProgram(p.program);
@@ -725,7 +773,8 @@ export class AtollEngine {
     const fade = this.fadeStart < 0 ? 1 : Math.min(1, (now - this.fadeStart) / CROSSFADE);
     if (fade >= 1) this.fadeStart = -1;
     gl.uniform1f(p.u.uFade!, fade);
-    gl.uniform1f(p.u.uCellPx!, this.params.pixelCell * this.scale);
+    gl.uniform1f(p.u.uCellPx!, this.current.texel);
+    gl.uniform1f(p.u.uPreviousPx!, this.previous.texel);
     gl.uniform2f(p.u.uSize!, this.pxW, this.pxH);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (!this.hasFrame) this.onFirstFrame?.();
@@ -741,7 +790,7 @@ export class AtollEngine {
     const g = this.isoGeometry();
     if (!this.tiles || this.tiles.w !== g.n || this.tiles.h !== g.n) {
       this.release(this.tiles);
-      this.tiles = { ...this.target(g.n, g.n), w: g.n, h: g.n };
+      this.tiles = this.target(g.n, g.n);
     }
     const shapes = this.animator.shapes(now).slice(0, MAX_SHAPES);
     const packed = new Float32Array(MAX_SHAPES * 4);
@@ -767,7 +816,7 @@ export class AtollEngine {
     gl.uniform2f(b.u.uSeedOffset!, ...this.seedOffset());
     gl.uniform1i(b.u.uGenerator!, GENERATOR_INDEX[this.theme.generator]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.viewport(0, 0, this.pxW, this.pxH);
+    gl.viewport(0, 0, this.current.w, this.current.h);
   }
 
   private encodeBake(now: number) {
@@ -787,7 +836,8 @@ export class AtollEngine {
     const b = this.bake;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.detail.fbo);
     gl.useProgram(b.program);
-    gl.uniform2f(b.u.uSize!, this.pxW, this.pxH);
+    gl.uniform2f(b.u.uGrid!, this.detail.w, this.detail.h);
+    gl.uniform1f(b.u.uTexel!, this.detail.texel);
     gl.uniform1i(b.u.uCount!, shapes.length);
     gl.uniform4fv(b.u.uShapes!, packed);
     gl.uniform4fv(b.u.uT!, ts);
@@ -830,7 +880,8 @@ export class AtollEngine {
     gl.uniform2f(u.uSeedOffset!, ...this.seedOffset());
     gl.uniform2f(u.uSize!, this.pxW, this.pxH);
     gl.uniform1i(u.uAnimate!, this.reducedMotion ? 0 : 1);
-    gl.uniform1f(u.uPixelCell!, this.params.pixelCell);
+    gl.uniform1f(u.uPixelCell!, this.cellPt);
+    gl.uniform1f(u.uTexel!, this.current.texel);
     const ra = new Float32Array(MAX_RIPPLES * 4);
     const rb = new Float32Array(MAX_RIPPLES * 4);
     this.ripples.forEach((r, i) => {
@@ -904,13 +955,15 @@ export class AtollEngine {
     const gl = this.gl;
     const p = this.sprite;
     const u = p.u;
-    const cell = this.params.pixelCell * this.scale;
-    const pixel = cell >= 1.5;
+    const cell = this.cellPx;
+    const pixel = cell > 0;
+    const { w, h, texel } = this.current;
     const snap = (x: number) => (pixel ? Math.round(x / cell) * cell : x);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(p.program);
-    gl.uniform2f(u.uViewport!, this.pxW, this.pxH);
+    // Whole cells can reach a little past the edge of the screen.
+    gl.uniform2f(u.uViewport!, w * texel, h * texel);
     gl.uniform1f(u.uCellPx!, cell);
     gl.uniform1f(u.uNightness!, this.nightness);
     gl.uniform1f(u.uSpriteScale!, this.scale);
@@ -951,11 +1004,14 @@ export class AtollEngine {
     const modelHeight = (kind: VisitorKind | DecorationKind) =>
       iso ? (ISO_MODEL_HEIGHT[kind] ?? 0) : 0;
     const t = this.reducedMotion ? 0 : now;
+    // Pixel art steps everything on the same beat, so the frames in between can be skipped.
+    const sway = pixel ? Math.floor(t * 4) / 4 : t;
+    const step = pixel ? Math.floor(t * 8) / 8 : t;
     const sprites: { y: number; paint: () => void }[] = [];
     // Scenery first, so visitors pass over it; in the isometric view, back to front.
     for (const d of this.decorations) {
       const sways = d.kind === "palm" || d.kind === "reed";
-      const phase = sways ? (pixel ? Math.floor((t + d.phase) * 4) / 4 : t + d.phase) : d.phase;
+      const phase = sways ? sway + d.phase : d.phase;
       const half = DECORATION_SIZE[d.kind] * d.scale * 1.5 * (pixel ? 1.4 : 1);
       const rotation = ROTATES[d.kind] ? d.rotation : 0;
       sprites.push({
@@ -987,7 +1043,7 @@ export class AtollEngine {
         y += Math.sin(l.heading) * 140 * k;
       }
       const sways = l.kind === "lighthouse" || l.kind === "volcano" || l.kind === "bottle";
-      const phase = sways ? (pixel ? Math.floor((t + l.phase) * 4) / 4 : t + l.phase) : l.phase;
+      const phase = sways ? sway + l.phase : l.phase;
       // Bridges and stones keep the line they were laid on; the rest stand upright.
       const heading = l.kind === "bridge" || l.kind === "stone" ? l.heading : 0;
       // The side-view lighthouse and volcano stand taller than their footprint;
@@ -1002,14 +1058,13 @@ export class AtollEngine {
       });
     }
     for (const route of ferries) {
-      const f = ferryPosition(route, t);
+      const f = ferryPosition(route, step);
       const heading = pixel ? Math.round(f.heading / (Math.PI / 4)) * (Math.PI / 4) : f.heading;
-      const phase = pixel ? Math.floor(t * 8) / 8 : t;
       const half = LANDMARK_SIZE.ferry * (pixel ? 1.4 : 1);
       const z = iso ? LANDMARK_ISO_HEIGHT.ferry : 0;
       sprites.push({
         y: f.y,
-        paint: () => draw(f.x, f.y, heading, phase, half, LANDMARK_SPRITE.ferry, z, 1),
+        paint: () => draw(f.x, f.y, heading, step, half, LANDMARK_SPRITE.ferry, z, 1),
       });
     }
     for (const st of this.steams) {

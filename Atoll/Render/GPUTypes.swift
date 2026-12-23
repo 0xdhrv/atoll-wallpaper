@@ -28,7 +28,8 @@ struct DetailUniforms {
     var seedOffset: SIMD2<Float>
     var generator: UInt32
     var texelPixels: Float
-    var pad: SIMD2<Float> = .zero
+    var detailPixels: Float
+    var pad: Float = 0
 }
 
 struct IsoBakeUniforms {
@@ -122,6 +123,13 @@ struct VisitorGPU {
     var alpha: Float
     var zTop: Float = 0
     var modelScale: Float = 1
+}
+
+struct UpscaleUniforms {
+    var cellPx: Float
+    var brightness: Float
+    var hasOverlay: UInt32
+    var pad: Float = 0
 }
 
 struct PresentUniforms {
@@ -248,6 +256,7 @@ final class MetalContext {
     let bakeIso: MTLComputePipelineState
     let composite: MTLRenderPipelineState
     let visitors: MTLRenderPipelineState
+    let upscale: MTLRenderPipelineState
     let present: MTLRenderPipelineState
     let outline: MTLRenderPipelineState
     let sceneFormat: MTLPixelFormat = .bgra8Unorm
@@ -299,6 +308,7 @@ final class MetalContext {
         bakeIso = compute("bakeIso")
         composite = render("fullscreenVertex", "compositeFragment", blend: false)
         visitors = render("visitorVertex", "visitorFragment", blend: true)
+        upscale = render("fullscreenVertex", "upscaleFragment", blend: false)
         present = render("fullscreenVertex", "presentFragment", blend: false)
         outline = render("fullscreenVertex", "outlineFragment", blend: false)
         emptyBuffer = device.makeBuffer(length: 64, options: .storageModeShared)!

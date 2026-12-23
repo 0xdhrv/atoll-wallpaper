@@ -26,6 +26,8 @@ final class HostRenderer: NSObject, MTKViewDelegate {
     private var fadeDuration: Double = 0
     private var lastFrame: Double = 0
     private var pendingWhileStopped = false
+    /// The pixel-art step on screen; nil when the next frame must draw.
+    private var shownBeat: Double?
 
     private(set) var policy: FramePolicy = .live
     var showsVisitors = true
@@ -59,6 +61,7 @@ final class HostRenderer: NSObject, MTKViewDelegate {
         current = ctx.device.makeTexture(descriptor: d)
         previous = ctx.device.makeTexture(descriptor: d)
         view?.drawableSize = size
+        shownBeat = nil
     }
 
     func screenChanged() {
@@ -73,6 +76,7 @@ final class HostRenderer: NSObject, MTKViewDelegate {
     func apply(policy: FramePolicy) {
         let old = self.policy
         self.policy = policy
+        shownBeat = nil
         guard let view else { return }
         switch policy {
         case .live:
@@ -97,6 +101,7 @@ final class HostRenderer: NSObject, MTKViewDelegate {
 
     /// Something changed. Live hosts pick it up on their next frame.
     func requestFrame() {
+        shownBeat = nil
         switch policy {
         case .live:
             if let view, view.isPaused == false { return }
@@ -144,9 +149,17 @@ final class HostRenderer: NSObject, MTKViewDelegate {
         if live { view.preferredFramesPerSecond = scene.isAnimating(at: now) ? 60 : 30 }
         if live, showsVisitors { scene.stepVisitors(dt: dt) }
 
+        // Pixel art moves in steps: most frames repeat the one on screen.
+        let beat = live && !busy && fadeDuration == 0 ? scene.heldBeat(at: now) : nil
+        if let beat, beat == shownBeat {
+            onSettledFrame?()
+            return
+        }
+
         guard let current, let previous, let drawable = view.currentDrawable,
               let cb = ctx.queue.makeCommandBuffer() else { return }
         scene.encode(into: current, commandBuffer: cb, time: now, animateWater: live)
+        shownBeat = beat
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture

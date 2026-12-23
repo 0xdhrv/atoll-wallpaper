@@ -182,18 +182,21 @@ export function dayOfYear(date: Date): number {
 
 // MARK: - Palettes per phase
 
-function shiftHue(c: OKLab, target: number, t: number): number {
-  let d = (target - hue(c)) % 360;
-  if (d > 180) d -= 360;
-  if (d < -180) d += 360;
-  return hue(c) + d * t;
-}
-
-/** Scales lightness and chroma, and pulls the hue part of the way toward the light's. */
+/**
+ * Scales lightness and chroma, then tints part of the way toward the light. Tinting, not
+ * turning the hue: blue on its way to orange would pass through green.
+ */
 function relight(rgb: RGB, L: number, C: number, h: number, pull: number): RGB {
   const c = toOKLab(rgb);
-  const H = chroma(c) < 0.02 ? h : shiftHue(c, h, pull);
-  return fromOKLab(lch(c.L * L, chroma(c) * C, H));
+  const own = chroma(c) * C;
+  const from = lch(c.L * L, own, hue(c));
+  const light = lch(c.L * L, 0.1 * C, h);
+  const mixed = {
+    L: from.L,
+    a: from.a + (light.a - from.a) * pull,
+    b: from.b + (light.b - from.b) * pull,
+  };
+  return fromOKLab(lch(c.L * L, Math.max(chroma(mixed), own * 0.7), hue(mixed)));
 }
 
 function lit(
@@ -226,6 +229,8 @@ export function ensurePlateContrast(p: Palette): Palette {
 
 export function paletteForPhase(theme: ThemeDefinition, phase: LightPhase): Palette {
   const base = toPalette(theme.palette);
+  // Among trees the accent is a sunlit leaf, not a sparkle, so low sun warms it instead of replacing it.
+  const leaves = theme.generator === "clearing" && theme.style !== "dunes";
   switch (phase) {
     case "day":
       return base;
@@ -235,7 +240,7 @@ export function paletteForPhase(theme: ThemeDefinition, phase: LightPhase): Pale
           base,
           { plateL: 0.94, waterL: 0.9, C: 0.95, hue: 15, pull: 0.16 },
           relight(base.line, 0.98, 1, 20, 0.5),
-          fromOKLab(lch(0.9, 0.07, 60)),
+          leaves ? relight(base.accent, 1, 1, 60, 0.3) : fromOKLab(lch(0.9, 0.07, 60)),
         ),
       );
     case "dusk":
@@ -244,7 +249,7 @@ export function paletteForPhase(theme: ThemeDefinition, phase: LightPhase): Pale
           base,
           { plateL: 0.86, waterL: 0.78, C: 1.05, hue: 45, pull: 0.25 },
           relight(base.line, 0.95, 1, 55, 0.6),
-          fromOKLab(lch(0.86, 0.13, 75)),
+          leaves ? relight(base.accent, 0.95, 1.1, 75, 0.5) : fromOKLab(lch(0.86, 0.13, 75)),
         ),
       );
     case "night":
@@ -253,8 +258,10 @@ export function paletteForPhase(theme: ThemeDefinition, phase: LightPhase): Pale
         lit(
           base,
           { plateL: 0.66, waterL: 0.5, C: 0.6, hue: 255, pull: 0.35 },
-          // Foam glows faintly cyan at night; stars are warm white.
-          fromOKLab(lch(0.8, 0.09, 195)),
+          // Foam glows faintly cyan at night, clouds and tree shadows don't; stars are warm white.
+          theme.generator === "shore"
+            ? fromOKLab(lch(0.8, 0.09, 195))
+            : relight(base.line, theme.generator === "canopy" ? 0.8 : 0.5, 0.6, 255, 0.35),
           fromOKLab(lch(0.95, 0.04, 90)),
         ),
       );
